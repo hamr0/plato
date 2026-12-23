@@ -501,6 +501,11 @@ that isn't `http(s)` (never used as a link).
 A comment dated before its parent is kept as is; parents are inserted
 first.
 
+Posts and comments by imported authors are left off the listings that span
+every sub (the home page's posts and comments, and `/rss`). They show on the
+sub page and its feed, the post page, the modlog, and the subscribed home
+view and personal feeds.
+
 ## OpenTimestamps anchor (M7/B6, operator-opt-in)
 
 A third trust layer, layered on top of B4's signature without

@@ -29,8 +29,8 @@ import { buildSubArchiveBytes } from '../../src/archive/sub-export.js';
 import {
   generateInstanceKeypair, signBytes, verifyArchiveSignature,
 } from '../../src/archive/signing.js';
-import { submitDraft, finalizeDraft, editPost, getPost, TITLE_MAX, BODY_MAX } from '../../src/content/post.js';
-import { addComment, COMMENT_BODY_MAX } from '../../src/content/comment.js';
+import { submitDraft, finalizeDraft, editPost, getPost, listPostsAcrossSubs, TITLE_MAX, BODY_MAX } from '../../src/content/post.js';
+import { addComment, listRecentCommentsAcrossSubs, COMMENT_BODY_MAX } from '../../src/content/comment.js';
 import { recordAction } from '../../src/content/mod.js';
 import {
   setSubFlairs, setSubDescription, SUB_DESCRIPTION_MAX, MAX_ACTIVE_SUBS_PER_OWNER,
@@ -461,6 +461,26 @@ test('importSubArchive: round-trip — exported sub re-emerges on a fresh instan
     rmSync(destPostsDir, { recursive: true, force: true });
     sourceDb.close();
     destDb.close();
+  }
+});
+
+test('importSubArchive: imported authors stay off the all-subs listings, signed or not', async (t) => {
+  for (const fingerprint of [undefined, null]) {
+    const dest = hostileFixture(t);
+    const parsed = await parsedFixture(t, fingerprint);
+    importDraft(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER });
+    const titles = (options) => listPostsAcrossSubs(dest.db, options).map((p) => p.title).sort();
+    const bodies = (options) => listRecentCommentsAcrossSubs(dest.db, options).map((c) => c.body).sort();
+
+    assert.deepEqual(titles(), ['mine']);
+    assert.deepEqual(titles({ subNames: ['lobby'] }), ['first post']);
+    assert.deepEqual(bodies(), ['local']);
+    assert.deepEqual(bodies({ subNames: ['lobby'] }), ['thread', 'top reply']);
+
+    // A local member of the imported sub is listed like anyone else.
+    dest.db.prepare('INSERT INTO posts (id, sub_name, handle, title, file_path, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('0000000000000f02', 'lobby', VICTIM, 'native in imported sub', 'posts/n.md', ts(400));
+    assert.deepEqual(titles(), ['mine', 'native in imported sub']);
   }
 });
 

@@ -8,6 +8,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { isBanned, isDisabled } from './mod.js';
+import { nativeAuthorSql } from './post.js';
 
 const ID_BYTES = 8;
 
@@ -125,6 +126,7 @@ export function listRecentCommentsAcrossSubs(db, { sort = 'new', sinceMs, limit 
   if (Array.isArray(subNames) && subNames.length === 0) return [];
   const extra = [];
   const params = [];
+  if (subNames == null) extra.push(`AND ${nativeAuthorSql('c.handle')}`);
   if (sinceMs != null) { extra.push('AND c.created_at >= ?'); params.push(sinceMs); }
   if (Array.isArray(subNames) && subNames.length > 0) {
     extra.push(`AND p.sub_name IN (${subNames.map(() => '?').join(',')})`);

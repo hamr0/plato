@@ -422,3 +422,100 @@ test('GET /?feed=subscribed&tab=comments: comment feed honors the same filter', 
   assert.match(body, /LOBBY-COMMENT-MARK/);
   assert.doesNotMatch(body, /META-COMMENT-MARK/);
 });
+
+// --- imported authors on the all-subs feeds ---
+
+const IMPORTED = '1'.repeat(64);
+const IMPORTED_UNSIGNED = '2'.repeat(64);
+const NATIVE = '3'.repeat(64);
+
+function seedAuthors(db) {
+  const insert = db.prepare(
+    'INSERT INTO handles (handle, pseudonym, first_seen_at, imported_from_fingerprint) VALUES (?, ?, ?, ?)'
+  );
+  insert.run(IMPORTED, 'imp-signed', Date.now(), 'sha256:' + 'f'.repeat(64));
+  insert.run(IMPORTED_UNSIGNED, 'imp-unsigned', Date.now(), 'unsigned');
+  insert.run(NATIVE, 'native-one', Date.now(), null);
+}
+
+function seedBy(db, handle, title, at = Date.now()) {
+  const id = randomBytes(8).toString('hex');
+  db.prepare('INSERT INTO posts (id, sub_name, handle, title, file_path, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(id, 'lobby', handle, title, `posts/${id}.md`, at);
+  return id;
+}
+
+function commentBy(db, handle, postId, body) {
+  db.prepare('INSERT INTO comments (id, post_id, handle, body, created_at) VALUES (?, ?, ?, ?, ?)')
+    .run(randomBytes(8).toString('hex'), postId, handle, body, Date.now());
+}
+
+async function subscribedJar(ctx) {
+  const jar = await loginAs(ctx, 'a@x.test');
+  await jfetch(jar, ctx.baseUrl + '/sub/lobby/subscribe', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ action: 'subscribe' }),
+  });
+  return jar;
+}
+
+test('imported posts: left off the all-subs home, shown on the sub page and subscribed feed', async (t) => {
+  const ctx = await spinUp(); t.after(() => teardown(ctx));
+  const { db } = ctx;
+  seedAuthors(db);
+  seedBy(db, IMPORTED, 'SIGNED-POST-MARK');
+  seedBy(db, IMPORTED_UNSIGNED, 'UNSIGNED-POST-MARK');
+  seedBy(db, NATIVE, 'NATIVE-POST-MARK');
+  const jar = await subscribedJar(ctx);
+  const page = async (path) => (await jfetch(jar, ctx.baseUrl + path)).text();
+
+  for (const sort of ['new', 'top', 'hot', 'old']) {
+    const body = await page(`/?sort=${sort}`);
+    assert.match(body, /NATIVE-POST-MARK/, sort);
+    assert.doesNotMatch(body, /SIGNED-POST-MARK/, sort);
+    assert.doesNotMatch(body, /UNSIGNED-POST-MARK/, sort);
+  }
+  for (const path of ['/sub/lobby', '/?feed=subscribed']) {
+    const body = await page(path);
+    assert.match(body, /SIGNED-POST-MARK/, path);
+    assert.match(body, /UNSIGNED-POST-MARK/, path);
+  }
+});
+
+test('imported comments: left off the all-subs comments tab; a local reply stays', async (t) => {
+  const ctx = await spinUp(); t.after(() => teardown(ctx));
+  const { db } = ctx;
+  seedAuthors(db);
+  const postId = seedBy(db, IMPORTED, 'imported post');
+  commentBy(db, IMPORTED, postId, 'SIGNED-COMMENT-MARK');
+  commentBy(db, IMPORTED_UNSIGNED, postId, 'UNSIGNED-COMMENT-MARK');
+  commentBy(db, NATIVE, postId, 'LOCAL-REPLY-MARK');
+  const jar = await subscribedJar(ctx);
+  const page = async (path) => (await jfetch(jar, ctx.baseUrl + path)).text();
+
+  for (const sort of ['new', 'top', 'old']) {
+    const body = await page(`/?tab=comments&sort=${sort}`);
+    assert.match(body, /LOCAL-REPLY-MARK/, sort);
+    assert.doesNotMatch(body, /SIGNED-COMMENT-MARK/, sort);
+    assert.doesNotMatch(body, /UNSIGNED-COMMENT-MARK/, sort);
+  }
+  const subscribed = await page('/?tab=comments&feed=subscribed');
+  assert.match(subscribed, /SIGNED-COMMENT-MARK/);
+  assert.match(subscribed, /UNSIGNED-COMMENT-MARK/);
+});
+
+test('imported posts do not shorten a home page or its pagination', async (t) => {
+  const ctx = await spinUp(); t.after(() => teardown(ctx));
+  const { db } = ctx;
+  seedAuthors(db);
+  for (let i = 0; i < 51; i++) seedBy(db, NATIVE, `NATIVE-${i}-MARK`, 1000 + i);
+  for (let i = 0; i < 60; i++) seedBy(db, IMPORTED, `IMPORTED-${i}-MARK`);
+
+  const first = await (await fetch(ctx.baseUrl + '/')).text();
+  assert.equal(new Set(first.match(/NATIVE-\d+-MARK/g)).size, 50);
+  assert.match(first, /rel="next"/);
+  const second = await (await fetch(ctx.baseUrl + '/?page=2')).text();
+  assert.match(second, /NATIVE-0-MARK/);
+  assert.doesNotMatch(second, /rel="next"/);
+});

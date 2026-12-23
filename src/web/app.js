@@ -1406,6 +1406,8 @@ function renderHome(req, res, { db, auth, postsDir }, searchParams) {
     // into a sub or (M6) by subscription. No algorithmic per-sub cap —
     // "no algorithm decides what you see" is the load-bearing rule, and
     // capping per-sub on the default view is itself a small algorithm.
+    // The one exclusion on the all-subs view, imported authors, is a fixed
+    // rule in the query, not ranking.
     const raw = listPostsAcrossSubs(db, { sort: filters.sort, sinceMs: sinceMs ?? undefined, limit: overFetch, offset, subNames: subNames ?? undefined });
     const sliced = sliceForPage(raw, limit);
     hasNext = sliced.hasNext;
@@ -3573,7 +3575,7 @@ function renderSubRss(res, { db, postsDir }, subName) {
 }
 
 // /rss — Atom 1.0 feed of the latest 50 non-removed, non-collapsed posts
-// across the WHOLE instance (every sub). The public firehose: the logged-out
+// across the WHOLE instance (every sub, imported authors left out). The public firehose: the logged-out
 // counterpart to the token-gated personal feed, so a reader can follow "what's
 // new here" without an account. Same latest-50 window as the per-sub and
 // personal feeds — a live sliding window recomputed per fetch, never a frozen
