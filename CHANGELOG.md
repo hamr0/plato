@@ -4,6 +4,28 @@ All notable changes to this project are documented here.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). plato has not yet shipped its first release; everything below is on the path to v1.
 
+## [0.16.6] - 2026-12-23 — sub import security fix; https-only imports
+
+### Security
+
+- **Sub import now treats the whole archive as untrusted. Please upgrade.** A sub archive built by a hostile source could add content outside its own sub, attribute content to existing local users, and replace the stored text of an existing post. Every version with sub import, up to and including 0.16.5, is affected. Upgrading does not re-check or repair anything imported earlier, so if you have imported a sub from a source you do not fully trust, review your instance for changes you do not recognise. Reported by Nuryudi BREAKDOWN ([bakayaroww](https://github.com/bakayaroww)) — thank you for reporting the import vulnerability.
+
+### Fixed
+
+- **POSTs under `/sub/<sub>/post/<id>/` check that the URL's parts belong together.** A post edit, new comment or comment edit now returns 404, before anything is written, when the sub, post and comment named in the URL do not match.
+
+### Changed
+
+- **Sub imports are https only, redirects included.** The import form, the worker and every fetch it makes refuse `http`. An `http` import already queued when you upgrade will fail.
+- **Imported scores start at 0.** Votes never travelled with an archive; scores no longer do either.
+- **Imported authors are left off the listings that span every sub** — the home page's posts and comments, and the instance-wide `/rss`. Their content still shows in its sub, the sub's feed, the post page, the modlog, and to the sub's subscribers in their home view and personal feeds. Authors from unsigned archives (`IMPORT_ALLOW_UNSIGNED=1`) are now marked as imported too.
+- **Imports have size limits and follow more of this instance's rules.** An archive is limited to 50,000 posts, comments and modlog rows combined, and 256 KiB per post file. It is also refused if a title, body, comment or sub description exceeds the live length cap, if the destination name is reserved or taken, if the importer already runs 5 active subs, or if it names an account that already exists here and was not introduced by the same source. The full list is in `docs/02-features/archive-format.md` under Import.
+- **A malformed archive is refused at once.** Only damaged downloads and similar technical failures are retried.
+
+### Documented
+
+- **PRD: polls are listed as planned** — wanted at some point, not scheduled, and nothing is designed yet.
+
 ## [0.16.5] - 2026-10-29 — URLhaus false positives on shared hosts; spam gates on comment edits
 
 ### Fixed
