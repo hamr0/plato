@@ -2,7 +2,7 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, readFileSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +25,10 @@ import { buildSubArchiveBytes } from '../../src/archive/sub-export.js';
 import {
   generateInstanceKeypair, signBytes, verifyArchiveSignature,
 } from '../../src/archive/signing.js';
+import { submitDraft, finalizeDraft, editPost, TITLE_MAX, BODY_MAX } from '../../src/content/post.js';
+import { addComment, COMMENT_BODY_MAX } from '../../src/content/comment.js';
+import { recordAction } from '../../src/content/mod.js';
+import { SYSTEM_HANDLE } from '../../src/content/spamPatterns.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -661,4 +665,193 @@ test('importSubArchive: pseudonym collision disambiguates with -2 at storage tim
     sourceDb.close();
     destDb.close();
   }
+});
+
+// --- archive contents are attacker-controlled ---
+
+const VICTIM = 'e'.repeat(64);
+const IMPORTER = 'c'.repeat(64);
+const VICTIM_FILE = '2026-05-06-victim01.md';
+
+// Destination instance with one local post (file on disk) and one comment.
+function hostileFixture(t) {
+  const db = memDb();
+  const dir = mkdtempSync(join(tmpdir(), 'plato-importtest-hostile-'));
+  t.after(() => { rmSync(dir, { recursive: true, force: true }); db.close(); });
+  ensureHandle(db, VICTIM, 'victim-pseudo');
+  ensureHandle(db, IMPORTER, 'importer-pseudo');
+  db.prepare('INSERT INTO subs (name, owner_handle, created_at) VALUES (?, ?, ?)').run('victim-sub', VICTIM, ts(0));
+  db.prepare('INSERT INTO posts (id, sub_name, handle, title, file_path, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run('victim01', 'victim-sub', VICTIM, 'mine', `posts/${VICTIM_FILE}`, ts(1));
+  db.prepare('INSERT INTO comments (id, post_id, handle, body, created_at) VALUES (?, ?, ?, ?, ?)')
+    .run('victimc1', 'victim01', VICTIM, 'local', ts(2));
+  writeFileSync(join(dir, VICTIM_FILE), 'original victim text\n');
+  return { db, dir };
+}
+
+function snapshot({ db, dir }) {
+  const rows = {};
+  for (const table of ['subs', 'sub_mods', 'subscriptions', 'handles', 'posts', 'comments', 'mod_actions']) {
+    rows[table] = db.prepare(`SELECT * FROM ${table}`).all();
+  }
+  return { rows, files: readdirSync(dir).map((f) => [f, readFileSync(join(dir, f), 'utf8')]) };
+}
+
+async function parsedFixture(t, fingerprint) {
+  const { tar, postsDir, sourceDb } = await buildFixtureArchive('lobby', fingerprint);
+  t.after(() => { rmSync(postsDir, { recursive: true, force: true }); sourceDb.close(); });
+  return parseAndVerifyArchive(tar);
+}
+
+// No transaction on purpose: a refusal has to come before the first write.
+async function assertRefused(t, mutate, pattern) {
+  const dest = hostileFixture(t);
+  const parsed = await parsedFixture(t);
+  mutate(parsed);
+  const before = snapshot(dest);
+  assert.throws(
+    () => importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER }),
+    (err) => {
+      assert.match(err.message, pattern);
+      assert.equal(err.terminal, true, 'refusal must not be retried');
+      assert.doesNotMatch(err.message, /[0-9a-f]{64}/);
+      return true;
+    },
+  );
+  assert.deepEqual(snapshot(dest), before);
+}
+
+test('importSubArchive: refuses a comment on a post outside the archive', async (t) => {
+  await assertRefused(t, (p) => { p.comments[0].post_id = 'victim01'; }, /not in the archive/);
+});
+
+test('importSubArchive: refuses a parent comment outside the archive or on another post', async (t) => {
+  await assertRefused(t, (p) => { p.comments[1].parent_comment_id = 'victimc1'; }, /same post/);
+  await assertRefused(t, (p) => {
+    p.posts.push({ ...p.posts[0], id: 'post02' });
+    p.postBodies.set('post02', p.postBodies.get('post01'));
+    p.comments[1].post_id = 'post02';
+  }, /same post/);
+});
+
+test('importSubArchive: refuses a local handle in any identity field', async (t) => {
+  const taken = /already exists on this instance/;
+  await assertRefused(t, (p) => { p.posts[0].handle = VICTIM; }, taken);
+  await assertRefused(t, (p) => { p.comments[0].handle = VICTIM; }, taken);
+  await assertRefused(t, (p) => { p.modlog[0].mod_handle = VICTIM; }, taken);
+  await assertRefused(t, (p) => { p.sub.owner_handle = VICTIM; }, taken);
+  await assertRefused(t, (p) => {
+    Object.assign(p.modlog[0], { action: 'ban', target_type: 'handle', target_id: VICTIM });
+  }, taken);
+});
+
+test('importSubArchive: SYSTEM_HANDLE may only be the acting mod of a modlog row', async (t) => {
+  const taken = /already exists on this instance/;
+  await assertRefused(t, (p) => { p.posts[0].handle = SYSTEM_HANDLE; }, taken);
+  await assertRefused(t, (p) => { p.comments[0].handle = SYSTEM_HANDLE; }, taken);
+  await assertRefused(t, (p) => { p.sub.owner_handle = SYSTEM_HANDLE; }, taken);
+  await assertRefused(t, (p) => {
+    p.modlog[0].mod_handle = SYSTEM_HANDLE;
+    p.modlog.push({ ...p.modlog[0], id: 'mod02', action: 'ban', target_type: 'handle', target_id: SYSTEM_HANDLE });
+  }, taken);
+});
+
+test('importSubArchive: refuses titles and bodies the live write paths would reject', async (t) => {
+  const wrap = (body) => Buffer.from(`---\ntitle: "x"\n---\n\n${body}\n`);
+  await assertRefused(t, (p) => { p.posts[0].title = 'x'.repeat(TITLE_MAX + 1); }, /post title exceeds/);
+  await assertRefused(t, (p) => { p.posts[0].title = 7; }, /post title is not text/);
+  await assertRefused(t, (p) => { p.postBodies.set('post01', wrap('x'.repeat(BODY_MAX + 1))); }, /post body exceeds/);
+  // The renderer doesn't treat a CRLF block as frontmatter, so it must count.
+  await assertRefused(t, (p) => {
+    p.postBodies.set('post01', Buffer.from(`---\r\nx: ${'y'.repeat(BODY_MAX)}\r\n---\r\n\r\nhi\r\n`));
+  }, /post body exceeds/);
+  await assertRefused(t, (p) => { p.comments[0].body = 'x'.repeat(COMMENT_BODY_MAX + 1); }, /comment body exceeds/);
+  await assertRefused(t, (p) => { p.comments[0].body = null; }, /comment body is not text/);
+});
+
+test('importSubArchive: refuses non-numeric scores and impossible timestamps', async (t) => {
+  const score = /is not a number/;
+  const time = /not a valid past timestamp/;
+  const future = Date.now() + 86_400_000;
+  await assertRefused(t, (p) => { p.posts[0].score = '999'; }, score);
+  await assertRefused(t, (p) => { p.comments[0].score = Infinity; }, score);
+  await assertRefused(t, (p) => { p.comments[0].score_at_collapse = 'x'; }, score);
+  await assertRefused(t, (p) => { p.posts[0].created_at = future; }, time);
+  await assertRefused(t, (p) => { p.comments[0].created_at = -1; }, time);
+  await assertRefused(t, (p) => { p.comments[0].edited_at = 1.5; }, time);
+  await assertRefused(t, (p) => { p.posts[0].collapsed_at = future; }, time);
+  await assertRefused(t, (p) => { p.posts[0].removed_at = String(ts(1)); }, time);
+  await assertRefused(t, (p) => { p.modlog[0].created_at = future; }, time);
+  await assertRefused(t, (p) => { p.sub.created_at = future; }, time);
+});
+
+test('importSubArchive: a colliding post id never touches the local post file', async (t) => {
+  const dest = hostileFixture(t);
+  const parsed = await parsedFixture(t);
+  // Same id and date as the victim's post → same file_path.
+  Object.assign(parsed.posts[0], { id: 'victim01', created_at: ts(1) });
+  parsed.postBodies.set('victim01', parsed.postBodies.get('post01'));
+  parsed.comments = [];
+  parsed.modlog = [];
+  const before = snapshot(dest);
+  dest.db.exec('BEGIN');
+  assert.throws(
+    () => importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER }),
+    /UNIQUE constraint failed/,
+  );
+  dest.db.exec('ROLLBACK');
+  assert.deepEqual(snapshot(dest), before);
+});
+
+test('importSubArchive: a genuine export with system, community, ban and removal rows and at-cap text imports', async (t) => {
+  const src = memDb();
+  const srcDir = mkdtempSync(join(tmpdir(), 'plato-importtest-src-'));
+  t.after(() => { rmSync(srcDir, { recursive: true, force: true }); src.close(); });
+  seedSourceFixture(src, srcDir, 'lobby');
+  // At-cap content through the live write paths, with browser CRLF line breaks.
+  const atCap = (max) => 'x\r\n'.repeat(20) + 'y'.repeat(max - 40);
+  const title = 't'.repeat(TITLE_MAX);
+  const { draftId } = submitDraft(src, { title, body: atCap(BODY_MAX), subName: 'lobby' });
+  const { postId } = finalizeDraft(src, { draftId, handle: ALICE, postsDir: srcDir });
+  const { draftId: d2 } = submitDraft(src, { title: 'edited', body: 'b', subName: 'lobby' });
+  const { postId: edited } = finalizeDraft(src, { draftId: d2, handle: ALICE, postsDir: srcDir });
+  editPost(src, { postId: edited, handle: ALICE, body: atCap(BODY_MAX), postsDir: srcDir });
+  const { commentId } = addComment(src, { postId, handle: BOB, body: atCap(COMMENT_BODY_MAX) });
+  recordAction(src, { subName: 'lobby', modHandle: ALICE, action: 'remove', targetType: 'post', targetId: postId, reason: 'r' });
+  ensureHandle(src, 'f'.repeat(64), 'lurker-pseudo'); // banned, never posted here
+  recordAction(src, { subName: 'lobby', modHandle: ALICE, action: 'ban', targetType: 'handle', targetId: 'f'.repeat(64) });
+  const row = src.prepare(
+    `INSERT INTO mod_actions (id, sub_name, mod_handle, action, target_type, target_id, created_at) VALUES (?, 'lobby', ?, ?, ?, ?, ?)`
+  );
+  row.run('sys01', SYSTEM_HANDLE, 'collapse', 'comment', commentId, ts(40));
+  row.run('community01', null, 'auto_uncollapse_community', 'comment', commentId, ts(41));
+  row.run('export01', ALICE, 'export', 'sub', 'lobby', ts(42));
+
+  const parsed = parseAndVerifyArchive(buildSubArchiveBytes(src, 'lobby', {
+    postsDir: srcDir, branding: { forumName: 'sourceforum', baseUrl: '' }, platoVersion: '0.1.0',
+  }));
+  const dest = hostileFixture(t);
+  const result = importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER });
+  assert.equal(result.counts.posts, 3);
+  assert.equal(result.counts.comments, 3);
+  assert.equal(result.counts.modActions, 6);
+});
+
+test('importSubArchive: a handle is reusable by the source that introduced it, and by no other', async (t) => {
+  const fp = `sha256:${'1'.repeat(64)}`;
+  const dest = hostileFixture(t);
+  const run = (parsed) => importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER });
+  run(await parsedFixture(t, fp));
+  // A second sub from the same source sharing both authors.
+  const second = (parsed) => {
+    Object.assign(parsed.sub, { name: 'annex' });
+    Object.assign(parsed.posts[0], { id: 'post02' });
+    parsed.postBodies.set('post02', parsed.postBodies.get('post01'));
+    parsed.comments = [{ ...parsed.comments[0], id: 'comm03', post_id: 'post02' }];
+    parsed.modlog = [];
+    return parsed;
+  };
+  const other = second(await parsedFixture(t, `sha256:${'2'.repeat(64)}`));
+  assert.throws(() => run(other), /already exists on this instance/);
+  assert.equal(run(second(await parsedFixture(t, fp))).counts.handles, 0);
 });

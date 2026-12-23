@@ -39,7 +39,7 @@ function frontmatterFor({ title, handle, subName, createdAt, body }) {
 // must not be re-stripped; a user body that begins with `---` is also
 // safe because the lines that follow won't match `key: value`.
 const FRONTMATTER_LINE_RE = /^[a-z_]+:\s/;
-function parseFrontmatter(raw) {
+export function parseFrontmatter(raw) {
   if (!raw.startsWith('---\n')) return raw;
   const rest = raw.slice(4);
   const close = rest.indexOf('\n---\n');
