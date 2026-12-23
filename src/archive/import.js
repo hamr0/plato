@@ -28,7 +28,8 @@
 //   8. Insert comments with original IDs, parents first, likewise at score 0.
 //   9. Insert mod_actions with imported_from_fingerprint set so the
 //      modlog renderer can prepend "[imported]" to the action label.
-//  10. Last, copy posts/<id>.md from the archive into postsDir.
+//  10. Last, write each post's .md into postsDir, rebuilt from the checked
+//      title, handle, sub, date and body.
 //
 // Errors abort the whole import — the caller is responsible for wrapping
 // in a transaction. We don't BEGIN here so the worker can choose its
@@ -39,7 +40,7 @@ import { resolve } from 'node:path';
 import { sha256Hex, validateManifest } from './manifest.js';
 import { readTar } from './extract.js';
 import { recordSubImport, ACTION_TARGET_TYPES } from '../content/mod.js';
-import { TITLE_MAX, BODY_MAX, parseFrontmatter } from '../content/post.js';
+import { TITLE_MAX, BODY_MAX, parseFrontmatter, frontmatterFor } from '../content/post.js';
 import { COMMENT_BODY_MAX } from '../content/comment.js';
 import { SYSTEM_HANDLE } from '../content/spamPatterns.js';
 import { HANDLE_RE } from '../identity/pseudonym.js';
@@ -175,14 +176,6 @@ export function parseAndVerifyArchive(tarBuf) {
   return { manifest, sub, posts, comments, modlog, votes, postBodies };
 }
 
-// Strip the YAML-ish frontmatter from a post body before persisting on
-// disk under THIS instance's posts/ tree. The frontmatter from the source
-// instance includes its handle (HMAC-derived under a different secret)
-// and its sub_name; we'd need to rewrite both. Instead we keep the
-// frontmatter as part of the on-disk file — it's the source-of-truth
-// snapshot, and live plato reads body via DB columns rather than
-// re-parsing the file. The .md is preserved as-is for archive-of-archive
-// consistency.
 function postFilePathFor(post) {
   // Mirrors the live plato path shape: posts/<YYYY-MM-DD>-<id>.md.
   // This makes posts.file_path UNIQUE constraint hold even if two
@@ -274,7 +267,8 @@ function parentsFirst(comments) {
 // every live write rule: blank titles and bodies are accepted.
 //
 // Returns what the insert should use where that differs from the archive:
-// { description, flairs, comments (parents first), modlog }.
+// { description, flairs, bodies (post id → body), comments (parents first),
+// modlog }.
 function validateArchiveContents(db, parsed, sourceMark, now) {
   const { manifest, sub, posts, comments, modlog, postBodies } = parsed;
   checkManifest(manifest, now);
@@ -300,12 +294,15 @@ function validateArchiveContents(db, parsed, sourceMark, now) {
   const flairs = accept('sub flairs', () => parseFlairs(serializeFlairs(sub.flairs ?? [])));
 
   const postIds = new Set();
+  const bodies = new Map();
   for (const p of posts) {
     postIds.add(p.id);
     useAuthor(p.handle, p.pseudonym);
     checkTimes(p, now, 'post');
     checkText(p.title, TITLE_MAX, 'post title');
-    checkText(archivedPostBody(postBodies.get(p.id)), BODY_MAX, 'post body');
+    const body = archivedPostBody(postBodies.get(p.id));
+    checkText(body, BODY_MAX, 'post body');
+    bodies.set(p.id, body);
   }
 
   const commentPost = new Map(comments.map((c) => [c.id, c.post_id]));
@@ -359,7 +356,7 @@ function validateArchiveContents(db, parsed, sourceMark, now) {
     if (taken) refuse(`an id in ${table} already exists on this instance`);
   }
 
-  return { description, flairs, comments: parentsFirst(comments), modlog: kept };
+  return { description, flairs, bodies, comments: parentsFirst(comments), modlog: kept };
 }
 
 // Best effort: the failure that led here is the one to report.
@@ -396,11 +393,11 @@ function httpUrlOrNull(value) {
 // banner can display where the bytes came from. Optional — falls back
 // to the manifest's instance.base_url when that is an http(s) URL.
 export function importSubArchive(db, { parsed, postsDir, importerHandle, renameTo = null, sourceUrl = null, now = Date.now() }) {
-  const { manifest, sub, posts, comments, postBodies } = parsed;
+  const { manifest, sub, posts, comments } = parsed;
   const sourceFp = manifest.instance.pubkey_fingerprint ?? null;
   const sourceMark = sourceFp ?? UNSIGNED_SOURCE;
 
-  const { description, flairs, comments: orderedComments, modlog } = validateArchiveContents(db, parsed, sourceMark, now);
+  const { description, flairs, bodies, comments: orderedComments, modlog } = validateArchiveContents(db, parsed, sourceMark, now);
 
   // 1. Resolve destination name.
   const destName = renameTo ?? sub.name;
@@ -510,7 +507,6 @@ export function importSubArchive(db, { parsed, postsDir, importerHandle, renameT
   );
   for (const p of posts) {
     const filePath = postFilePathFor(p);
-    const bodyBuf = postBodies.get(p.id);
     postInsert.run(
       p.id, destName, p.handle, p.title, filePath, p.created_at,
       0, p.edited_at ?? null,
@@ -519,7 +515,10 @@ export function importSubArchive(db, { parsed, postsDir, importerHandle, renameT
       p.sensitive ? 1 : 0,
       p.collapsed_at ?? null, p.removed_at ?? null, p.collapsed_at != null ? 0 : null,
     );
-    files.push([resolve(postsDir, filePath.replace(/^posts\//, '')), bodyBuf]);
+    const file = frontmatterFor({
+      title: p.title, handle: p.handle, subName: destName, createdAt: p.created_at, body: bodies.get(p.id),
+    });
+    files.push([resolve(postsDir, filePath.replace(/^posts\//, '')), file]);
   }
 
   // 5. Comments, parents first so the parent_comment_id foreign key holds.
@@ -566,10 +565,10 @@ export function importSubArchive(db, { parsed, postsDir, importerHandle, renameT
   mkdirSync(postsDir, { recursive: true });
   const written = [];
   try {
-    for (const [path, buf] of files) {
+    for (const [path, text] of files) {
       // Listed before the write: one that fails midway leaves a partial file.
       written.push(path);
-      writeFileSync(path, buf);
+      writeFileSync(path, text);
     }
   } catch (err) {
     removePostFiles(written);

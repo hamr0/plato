@@ -19,7 +19,7 @@ function dateStamp() {
   return new Date().toISOString().slice(0, 10); // YYYY-MM-DD
 }
 
-function frontmatterFor({ title, handle, subName, createdAt, body }) {
+export function frontmatterFor({ title, handle, subName, createdAt, body }) {
   return [
     '---',
     `title: ${JSON.stringify(title)}`,

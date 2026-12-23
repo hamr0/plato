@@ -29,7 +29,7 @@ import { buildSubArchiveBytes } from '../../src/archive/sub-export.js';
 import {
   generateInstanceKeypair, signBytes, verifyArchiveSignature,
 } from '../../src/archive/signing.js';
-import { submitDraft, finalizeDraft, editPost, TITLE_MAX, BODY_MAX } from '../../src/content/post.js';
+import { submitDraft, finalizeDraft, editPost, getPost, TITLE_MAX, BODY_MAX } from '../../src/content/post.js';
 import { addComment, COMMENT_BODY_MAX } from '../../src/content/comment.js';
 import { recordAction } from '../../src/content/mod.js';
 import {
@@ -756,6 +756,28 @@ test('importSubArchive: refuses titles and bodies the live write paths would rej
   await assertRefused(t, (p) => { p.comments[0].body = null; }, /comment body is not text/);
 });
 
+// The archive's one post, imported with `raw` as its .md: the file left on disk.
+async function importedPostFile(t, raw) {
+  const dest = hostileFixture(t);
+  const parsed = await parsedFixture(t);
+  parsed.postBodies.set('0000000000000a01', Buffer.from(raw));
+  importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER });
+  return readFileSync(join(dest.dir, '2026-05-06-0000000000000a01.md'), 'utf8');
+}
+
+const IMPORTED_HEADER = `---\ntitle: "first post"\nhandle: ${ALICE}\nsub_name: lobby\ncreated_at: ${ts(10)}\n---\n`;
+
+test('importSubArchive: the stored post file is rebuilt, without extra header lines', async (t) => {
+  const extra = `extra_key: ${'y'.repeat(100)}\n`.repeat(3000);
+  const stored = await importedPostFile(t, `---\ntitle: "other"\nhandle: ${BOB}\n${extra}---\n\nhello world\n`);
+  assert.equal(stored, `${IMPORTED_HEADER}\nhello world\n`);
+});
+
+test('importSubArchive: a CRLF body keeps its text, stored with LF', async (t) => {
+  const stored = await importedPostFile(t, '---\ntitle: "first post"\n---\n\none\r\n\r\ntwo\n');
+  assert.equal(stored, `${IMPORTED_HEADER}\none\n\ntwo\n`);
+});
+
 test('importSubArchive: refuses impossible timestamps', async (t) => {
   const time = /not a valid past timestamp/;
   const future = Date.now() + 86_400_000;
@@ -1210,6 +1232,11 @@ test('importSubArchive: a genuine export with system, community, ban and removal
   assert.equal(
     dest.db.prepare('SELECT flair_slug FROM posts WHERE id = ?').get(postId).flair_slug, 'news',
   );
+  // Submitted and edited bodies at the cap arrive whole.
+  for (const id of [postId, edited]) {
+    const body = (db, dir) => getPost(db, id, dir).body;
+    assert.equal(body(dest.db, dest.dir), body(src, srcDir));
+  }
 
   // The imported sub travels on: suffixed pseudonyms, [imported] rows, the
   // native import row, and one row naming content no export carries.

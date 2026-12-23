@@ -406,8 +406,10 @@ destination's secret differs from the source's.
 ### Posts, comments, votes
 
 - Posts insert with original 16-hex IDs, timestamps, flair,
-  sensitive flag, and soft/hard mod state. Markdown bodies copied from
-  the archive into the destination's `posts/` tree.
+  sensitive flag, and soft/hard mod state. Each `.md` file in the
+  destination's `posts/` tree is rebuilt from the post's title, author
+  handle, destination sub, creation time and Markdown body (CRLF becomes
+  LF); other header lines in the archived file are not kept.
 - Comments insert with original IDs and `parent_comment_id` threading.
 - Votes are NOT reconstructed (per-voter rows are not in the archive —
   privacy lock from §votes.json above). Scores do not travel either:
