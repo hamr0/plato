@@ -168,7 +168,7 @@ Same page for everyone — logged in, logged out, no personalization. Two sectio
 - ...
 ```
 
-**Recent posts (chronological by default)**: a stream of posts from any sub on the instance, newest first. Shows time, sub, title, score. As of M5/B9 polish, no per-sub cap — one busy sub *can* dominate the feed; the reader's response is to use the date filter, click into a specific sub, or (M6) subscribe so the home becomes "their subs." A per-sub cap would be a small algorithmic intervention, and "no algorithm decides what you see" is load-bearing.
+**Recent posts (chronological by default)**: a stream of posts from any sub on the instance, newest first (imported authors are left out; see *Posts, comments, votes* under the sub-import posture). Shows time, sub, title, score. As of M5/B9 polish, no per-sub cap — one busy sub *can* dominate the feed; the reader's response is to use the date filter, click into a specific sub, or (M6) subscribe so the home becomes "their subs." A per-sub cap would be a small algorithmic intervention, and "no algorithm decides what you see" is load-bearing.
 
 **Top-nav filters (M5/B8)**: the home feed exposes three orthogonal axes — `Posts | Comments` tab (comments tab shows `listRecentCommentsAcrossSubs`, removed-comments excluded), sort `new | old | top | hot` (hot is post-only; uses HN-shape `score / (age_hours + 2)^1.5`), and date `24h | week | all`. One feed shape: `listPostsAcrossSubs(sort, sinceMs)` for every combination, defaults `sort=new` + `date=all`. `Subscribed | All` toggle deferred to M6.
 
