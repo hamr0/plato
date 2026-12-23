@@ -57,13 +57,14 @@ export function isBlockedAddress(ip) {
 }
 
 // Parse + validate an outbound import URL. Resolves DNS and throws if the
-// scheme isn't http(s) or the host maps to any blocked address. Returns the
+// scheme isn't https or the host maps to any blocked address. Every redirect
+// hop and the .sig and pubkey fetches pass through here too. Returns the
 // parsed URL on success. `lookup` is injectable for tests.
 export async function assertPublicUrl(rawUrl, { lookup = dnsLookup } = {}) {
   let u;
   try { u = new URL(rawUrl); } catch { throw new Error('import: source URL is not a valid URL'); }
-  if (u.protocol !== 'https:' && u.protocol !== 'http:') {
-    throw new Error('import: source URL must be http(s)');
+  if (u.protocol !== 'https:') {
+    throw new Error('import: source URL must be https');
   }
   let addrs;
   try {

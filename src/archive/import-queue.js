@@ -43,8 +43,8 @@ function assertUrl(label, value) {
   }
   let parsed;
   try { parsed = new URL(value); } catch { throw new Error(`${label}: sourceUrl is not a valid URL`); }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error(`${label}: sourceUrl must be http(s)`);
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`${label}: sourceUrl must be https`);
   }
 }
 

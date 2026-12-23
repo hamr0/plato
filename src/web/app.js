@@ -3969,9 +3969,9 @@ async function handleSubImportRequest(req, res, { db, auth }) {
       title: 'invalid url', message: `"${sourceUrl}" is not a valid URL.`,
     }));
   }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+  if (parsed.protocol !== 'https:') {
     return send(res, 400, errorPage(req, { db, auth }, {
-      title: 'invalid url', message: 'only http(s) URLs are supported.',
+      title: 'invalid url', message: 'only https URLs are supported.',
     }));
   }
   if (renameTo) {

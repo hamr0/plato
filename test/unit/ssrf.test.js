@@ -38,10 +38,15 @@ test('isBlockedAddress: garbage fails closed', () => {
   assert.equal(isBlockedAddress(''), true);
 });
 
-test('assertPublicUrl: rejects non-http(s) schemes', async () => {
+test('assertPublicUrl: rejects non-https schemes', async () => {
   const lookup = stubLookup({});
-  await assert.rejects(() => assertPublicUrl('file:///etc/passwd', { lookup }), /http\(s\)/);
-  await assert.rejects(() => assertPublicUrl('gopher://x/', { lookup }), /http\(s\)/);
+  await assert.rejects(() => assertPublicUrl('file:///etc/passwd', { lookup }), /must be https/);
+  await assert.rejects(() => assertPublicUrl('gopher://x/', { lookup }), /must be https/);
+});
+
+test('assertPublicUrl: rejects http even for a public address', async () => {
+  const lookup = stubLookup({ 'good.test': ['93.184.216.34'] });
+  await assert.rejects(() => assertPublicUrl('http://good.test/archive.tar.gz', { lookup }), /must be https/);
 });
 
 test('assertPublicUrl: rejects hosts resolving to a private address', async () => {
@@ -51,8 +56,8 @@ test('assertPublicUrl: rejects hosts resolving to a private address', async () =
 
 test('assertPublicUrl: rejects IP-literal loopback / metadata targets', async () => {
   const lookup = stubLookup({ '127.0.0.1': ['127.0.0.1'], '169.254.169.254': ['169.254.169.254'] });
-  await assert.rejects(() => assertPublicUrl('http://127.0.0.1:6379/', { lookup }), /private or reserved/);
-  await assert.rejects(() => assertPublicUrl('http://169.254.169.254/latest/meta-data/', { lookup }), /private or reserved/);
+  await assert.rejects(() => assertPublicUrl('https://127.0.0.1:6379/', { lookup }), /private or reserved/);
+  await assert.rejects(() => assertPublicUrl('https://169.254.169.254/latest/meta-data/', { lookup }), /private or reserved/);
 });
 
 test('assertPublicUrl: rejects when ANY resolved address is private (rebinding guard)', async () => {

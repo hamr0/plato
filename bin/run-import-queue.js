@@ -9,7 +9,7 @@
 // IMPORT_OFFPEAK_START / IMPORT_OFFPEAK_END / IMPORT_OFFPEAK_DISABLE).
 //
 // Per-job flow:
-//   1. Fetch source URL (HTTPS preferred). Refuse non-200, oversize.
+//   1. Fetch source URL (HTTPS only, redirects included). Refuse non-200, oversize.
 //   2. Gunzip → tar buffer (decompressed size also capped).
 //   3. Gate: verify per-file SHA-256 and check everything that needs only
 //      the archive (parseAndVerifyArchive).

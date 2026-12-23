@@ -59,13 +59,15 @@ function ensureHandle(db, handle, pseudonym) {
 
 // --- queue state machine ---
 
-test('enqueueSubImport: requires handle, valid http(s) url', () => {
+test('enqueueSubImport: requires handle, valid https url', () => {
   const db = memDb();
   ensureHandle(db, ALICE, 'alice-pseudo');
   assert.throws(() => enqueueSubImport(db, { sourceUrl: '', requestedBy: ALICE }), /sourceUrl/);
   assert.throws(() => enqueueSubImport(db, { sourceUrl: SOURCE_URL, requestedBy: '' }), /requestedBy/);
   assert.throws(() => enqueueSubImport(db, { sourceUrl: 'not-a-url', requestedBy: ALICE }), /valid URL/);
-  assert.throws(() => enqueueSubImport(db, { sourceUrl: 'ftp://x/y', requestedBy: ALICE }), /http\(s\)/);
+  assert.throws(() => enqueueSubImport(db, { sourceUrl: 'ftp://x/y', requestedBy: ALICE }), /must be https/);
+  assert.throws(() => enqueueSubImport(db, { sourceUrl: 'http://source.example.com/a.tar.gz', requestedBy: ALICE }), /must be https/);
+  assert.equal(db.prepare('SELECT COUNT(*) AS n FROM import_jobs').get().n, 0);
 });
 
 test('enqueueSubImport: dedupes pending requests per (url, handle)', () => {
@@ -1538,6 +1540,16 @@ test('run-import-queue: a refused archive fails the job on the first attempt and
   assert.equal(row.retry_count, 1);
   assert.match(row.error_message, /already exists on this instance/);
   assert.ok(!readdirSync(dir).includes('posts'), 'no post files');
+});
+
+test('run-import-queue: an https URL that redirects to http is not followed', async (t) => {
+  const { row } = await runWorker(t, () => {}, {
+    preload: `globalThis.fetch = async (url) => url === 'https://93.184.216.34/a.tar.gz'
+      ? new Response(null, { status: 302, headers: { location: 'http://93.184.216.34/a.tar.gz' } })
+      : new Response(readFileSync(process.env.ARCHIVE_FILE));`,
+  });
+  assert.match(row.error_message, /must be https/);
+  assert.equal(row.completed_at, null);
 });
 
 test('run-import-queue: a failed COMMIT leaves no post files', async (t) => {
