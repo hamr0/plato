@@ -78,7 +78,7 @@ export function buildManifest({
 export function validateManifest(m) {
   if (!m || typeof m !== 'object') throw new Error('manifest: not an object');
   if (m.format_version !== FORMAT_VERSION) {
-    throw new Error(`manifest: unsupported format_version ${m.format_version} (expected ${FORMAT_VERSION})`);
+    throw new Error(`manifest: unsupported format_version ${JSON.stringify(m.format_version)} (expected ${FORMAT_VERSION})`);
   }
   if (typeof m.plato_version !== 'string') throw new Error('manifest: plato_version must be a string');
   validateKind(m.kind);

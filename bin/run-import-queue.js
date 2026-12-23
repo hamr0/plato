@@ -31,7 +31,7 @@ import {
   findCompletedImportBySource,
 } from '../src/archive/import-queue.js';
 import { recordNotification } from '../src/content/notification.js';
-import { parseAndVerifyArchive, importSubArchive } from '../src/archive/import.js';
+import { parseAndVerifyArchive, importSubArchive, removePostFiles } from '../src/archive/import.js';
 import { verifyArchiveSignature, signatureFetchDisposition } from '../src/archive/signing.js';
 import { assertPublicUrl } from '../src/archive/ssrf.js';
 import { initFlightlog } from '../src/flightlog.js';
@@ -180,6 +180,8 @@ try {
     });
     db.exec('COMMIT');
   } catch (err) {
+    // Set only when it was COMMIT that threw; before ROLLBACK, which can throw too.
+    removePostFiles(result?.postFiles ?? []);
     db.exec('ROLLBACK');
     throw err;
   }

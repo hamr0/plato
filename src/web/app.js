@@ -1863,7 +1863,7 @@ function renderSubCreate(req, res, { db, auth }, searchParams) {
       <button>import</button>
     </form>
     <p class="muted">paste the URL of an exported sub archive. the server fetches the bytes directly — no upload, no chain-of-custody. if the source instance is offline, the URL must point to wherever you've mirrored the archive (archive.org, S3, a static host).</p>
-    <p class="muted">you become the new sub's mod on this instance. all original posts, comments, votes, and modlog entries are preserved verbatim. pseudonyms that collide with existing ones get bracket marks (e.g., <code>clever-tiger</code> → <code>[clever]-tiger</code>). modlog rows from the archive are tagged <code>[imported]</code>.</p>
+    <p class="muted">you become the new sub's mod on this instance. posts, comments and modlog entries come with their original dates; votes do not, so every score starts at zero. a pseudonym already taken here gets a numeric suffix that isn't shown. modlog rows from the archive are tagged <code>[imported]</code>.</p>
     <p class="muted">you'll get a memlog notification when the import finishes — usually within the next off-peak window.</p>`;
   send(
     res,

@@ -173,8 +173,8 @@ The public mod-actions log, scoped to the archive's content.
     "mod_handle": "<64-hex>",                // handle of the moderator who acted
     "mod_pseudonym": "mod-name",
     "action": "remove",                      // see canonical list below
-    "target_type": "post",                   // "post" | "comment" | "handle"
-    "target_id": "<16-hex or 64-hex handle>",
+    "target_type": "post",                   // "post" | "comment" | "handle" | "sub"
+    "target_id": "<16-hex, 64-hex handle, or sub name>",
     "reason": "off-topic" | null,
     "created_at": 1762345678901
   }
@@ -182,7 +182,7 @@ The public mod-actions log, scoped to the archive's content.
 ]
 ```
 
-**Canonical actions:** `collapse`, `uncollapse`, `remove`, `unremove`, `ban`, `unban`, `promote_mod`, `demote_mod`, `transfer_owner`. Importers should treat this list as open-ended; plato's importer accepts the values its `mod_actions` table accepts (also `auto_uncollapse_community`, `auto_disable_inactivity`, `manual_reactivate`, `export`, `import`) and refuses an archive carrying any other.
+**Canonical actions:** `collapse`, `uncollapse`, `remove`, `unremove`, `ban`, `unban`, `promote_mod`, `demote_mod`, `transfer_owner`. Importers should treat this list as open-ended; plato's importer accepts the values its `mod_actions` table accepts (also `auto_uncollapse_community`, `auto_disable_inactivity`, `manual_reactivate`, `export`, `import`) and refuses an archive carrying any other. Each takes one kind of target: `collapse`, `uncollapse`, `remove`, `unremove` and `auto_uncollapse_community` a `post` or `comment`; `ban`, `unban`, `promote_mod`, `demote_mod` and `transfer_owner` a `handle`; the other four a `sub`.
 
 ### `votes.json`
 
@@ -423,37 +423,60 @@ imported as <name>" without creating duplicates.
 
 ### Refusal cases
 
-- `manifest.kind === 'user'` — refuse outright.
-- Per-file SHA-256 mismatch against the manifest.
-- Network failures, oversized archives (default cap 500MB), non-200
-  responses, non-tarball content-types — all retry up to 3 attempts,
-  then SLA-sweep at 3 days.
+Retried (up to 3 attempts, then SLA-sweep at 3 days), because a damaged
+or interrupted download can cause them:
 
-The contents are refused as a whole, on the first attempt and before
-any write, when:
+- network failures, oversized archives (default cap 500MB, compressed or
+  decompressed), non-200 responses;
+- bytes that don't gunzip or read as a tar;
+- a file whose size or SHA-256 doesn't match the manifest;
+- a `5xx`/`429`/`403` or network error on the `.sig` / pubkey fetch.
 
+Any other unexpected failure (a database or disk error) is retried too.
+
+Refused on the first attempt, before any write:
+
+- `manifest.json` is missing, isn't JSON, or is malformed, or its `kind`
+  is `user`;
+- the manifest doesn't list `subs.json`, `posts.json`, `comments.json`,
+  `modlog.json`, `votes.json` or a post's `posts/<id>.md`, or lists a file
+  the archive doesn't carry;
+- one of those JSON files doesn't parse or has the wrong shape
+  (`posts`, `comments` and `modlog` are lists of objects, `subs` a list of
+  exactly one object named `manifest.scope.sub`, `votes` an object);
+- a post or comment ID is not 16 lowercase hex, or a mod-action ID has
+  characters outside `A-Z a-z 0-9 _ -` (max 64);
+- the signature does not verify, or the archive is unsigned (see above);
+- the same source archive was already imported;
 - the destination sub name (the archive's, or `renameTo` when given) is
   one the create form would refuse (format or reserved) or is already in
   use — a source name that can't be used here imports under a `renameTo`;
 - the importer already runs the maximum of 5 active subs (disabled subs
   don't count);
-- a post, comment or mod-action ID is repeated, is already in use on the
-  destination, or has characters outside `A-Z a-z 0-9 _ -` (max 64);
-- a comment or its parent is not in the archive (or not on that post);
+- an ID is repeated or already in use on the destination;
+- a comment or its parent is not in the archive (or not on that post), or
+  a comment is its own ancestor;
 - a handle is not 64 hex, or already exists on the destination and was
   not introduced by the same source;
 - a title, body, comment or sub description exceeds the live length cap;
 - flairs, a pseudonym, `default_sort`, a modlog `action` / `target_type`
-  / `target_id`, or a timestamp (including `exported_at`, none may be in
-  the future) is not something plato writes;
+  pair or `target_id`, or a timestamp (including `exported_at`, none may
+  be in the future) is not something plato writes;
 - manifest `forum_name` (max 200), `base_url` (max 2048) or
   `pubkey_fingerprint` is malformed.
 
-Some things are dropped instead of refused: modlog rows naming a post or
-comment the archive doesn't carry, a post's `flair_slug` that the sub's
-flair list doesn't define, a modlog `reason` over 10,000 characters (the
-action is kept), and a `base_url` that isn't `http(s)` (never used as a
-link).
+Not every live write rule is applied: blank titles and bodies are
+accepted.
+
+Some things are changed or dropped instead of refused: a modlog row about
+the sub takes the destination sub's name as its `target_id`; a modlog row
+naming a post or comment the archive doesn't carry is skipped, as are a
+post's `flair_slug` that the sub's flair list doesn't define, a modlog
+`reason` over 10,000 characters (the action is kept), and a `base_url`
+that isn't `http(s)` (never used as a link).
+
+A comment dated before its parent is kept as is; parents are inserted
+first.
 
 ## OpenTimestamps anchor (M7/B6, operator-opt-in)
 

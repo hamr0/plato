@@ -160,6 +160,24 @@ test('listModActions: returns most-recent first, scoped to sub', () => {
   assert.equal(rows[1].target_id, 'p1');
 });
 
+test('recordAction: each action names the target types it takes', () => {
+  const db = openDb(':memory:');
+  const needs = {
+    'post|comment': ['collapse', 'uncollapse', 'remove', 'unremove'],
+    handle: ['ban', 'unban', 'promote_mod', 'demote_mod', 'transfer_owner'],
+    sub: ['auto_disable_inactivity', 'manual_reactivate'],
+  };
+  for (const [types, actions] of Object.entries(needs)) {
+    for (const action of actions) {
+      assert.throws(
+        () => recordAction(db, { subName: 's', modHandle: 'h', action, targetType: 'nope', targetId: 'x' }),
+        { message: `recordAction: ${action} requires targetType ${types}` },
+      );
+    }
+  }
+  db.close();
+});
+
 test('MOD_ACTIONS exposes all 11 known actions and is frozen', () => {
   // 9 baseline + 2 sub-state actions added in M5/B12 (auto_disable_inactivity,
   // manual_reactivate). Count guard so adding silent actions surfaces in CI.
