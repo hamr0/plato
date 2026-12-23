@@ -20,6 +20,11 @@ export function sha256Hex(bytes) {
   return h.digest('hex');
 }
 
+// Errors quote file paths from the archive, which can be any length.
+export function clip(text) {
+  return text.length > 100 ? `${text.slice(0, 100)}...` : text;
+}
+
 // Build a manifest from already-hashed file entries. Caller is responsible
 // for hashing because file content may be streamed from disk in B2/B3 and
 // we want hashing to happen at write-time (one pass) rather than re-reading.
@@ -78,7 +83,8 @@ export function buildManifest({
 export function validateManifest(m) {
   if (!m || typeof m !== 'object') throw new Error('manifest: not an object');
   if (m.format_version !== FORMAT_VERSION) {
-    throw new Error(`manifest: unsupported format_version ${JSON.stringify(m.format_version)} (expected ${FORMAT_VERSION})`);
+    const got = typeof m.format_version === 'number' ? ` ${m.format_version}` : '';
+    throw new Error(`manifest: unsupported format_version${got} (expected ${FORMAT_VERSION})`);
   }
   if (typeof m.plato_version !== 'string') throw new Error('manifest: plato_version must be a string');
   validateKind(m.kind);
@@ -109,7 +115,7 @@ export function verifyFile(manifest, path, bytes) {
 
 function validateKind(kind) {
   if (kind !== 'sub' && kind !== 'user') {
-    throw new Error(`manifest: kind must be 'sub' or 'user', got ${JSON.stringify(kind)}`);
+    throw new Error("manifest: kind must be 'sub' or 'user'");
   }
 }
 
@@ -151,15 +157,15 @@ function validateFiles(files) {
     if (!f || typeof f !== 'object') throw new Error('manifest: every files[] entry must be an object');
     if (typeof f.path !== 'string' || f.path.length === 0) throw new Error('manifest: file.path must be a non-empty string');
     if (f.path.includes('..') || f.path.startsWith('/')) {
-      throw new Error(`manifest: file.path must be relative and not traverse parents: ${f.path}`);
+      throw new Error(`manifest: file.path must be relative and not traverse parents: ${clip(f.path)}`);
     }
     if (typeof f.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(f.sha256)) {
-      throw new Error(`manifest: file.sha256 must be 64-char lowercase hex: ${f.path}`);
+      throw new Error(`manifest: file.sha256 must be 64-char lowercase hex: ${clip(f.path)}`);
     }
     if (!Number.isInteger(f.size) || f.size < 0) {
-      throw new Error(`manifest: file.size must be a non-negative integer: ${f.path}`);
+      throw new Error(`manifest: file.size must be a non-negative integer: ${clip(f.path)}`);
     }
-    if (seen.has(f.path)) throw new Error(`manifest: duplicate file path: ${f.path}`);
+    if (seen.has(f.path)) throw new Error(`manifest: duplicate file path: ${clip(f.path)}`);
     seen.add(f.path);
   }
 }

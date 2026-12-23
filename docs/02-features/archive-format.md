@@ -425,34 +425,53 @@ imported as <name>" without creating duplicates.
 
 ### Refusal cases
 
-Retried (up to 3 attempts, then SLA-sweep at 3 days), because a damaged
-or interrupted download can cause them:
+An import runs in three stages:
+
+1. **Unpack** the download: gunzip, read the tar, and match each file's
+   size and SHA-256 to the manifest.
+2. **Check** everything that depends on the archive alone. Nothing is
+   stored and no database lock is held. The job records the source's
+   manifest fields only after this stage passes; the signature and
+   already-imported checks follow it.
+3. **Save** in one transaction: the checks that depend on the
+   destination, then the rows and post files.
+
+Retried (up to 3 attempts, then SLA-sweep at 3 days):
 
 - network failures, oversized archives (default cap 500MB, compressed or
   decompressed), non-200 responses;
 - bytes that don't gunzip or read as a tar;
 - a file whose size or SHA-256 doesn't match the manifest;
-- a `5xx`/`429`/`403` or network error on the `.sig` / pubkey fetch.
+- a well-formed timestamp (including `exported_at`) later than the
+  destination's clock, so a source clock slightly ahead passes on a later
+  attempt;
+- a `5xx`/`429`/`403` or network error on the `.sig` / pubkey fetch;
+- a database or disk error while saving.
 
-Any other unexpected failure (a database or disk error) is retried too.
-
-Refused on the first attempt, before any write:
+Refused on the first attempt, with nothing imported. Any other failure
+while checking the archive is final too.
 
 - `manifest.json` is missing, isn't JSON, or is malformed, or its `kind`
   is `user`;
+- manifest `forum_name` (max 200), `base_url` (max 2048),
+  `exported_at` (max 40), `scope.sub` (the sub-name format; reserved
+  names are allowed here) or `pubkey_fingerprint` is malformed;
 - the manifest doesn't list `subs.json`, `posts.json`, `comments.json`,
   `modlog.json`, `votes.json` or a post's `posts/<id>.md`, or lists a file
   the archive doesn't carry;
 - one of those JSON files doesn't parse or has the wrong shape
   (`posts`, `comments` and `modlog` are lists of objects, `subs` a list of
   exactly one object named `manifest.scope.sub`, `votes` an object);
+- posts, comments and modlog rows number more than 50,000 combined;
+- a `posts/<id>.md` file is larger than 256 KiB;
 - a post or comment ID is not 16 lowercase hex, or a mod-action ID has
   characters outside `A-Z a-z 0-9 _ -` (max 64);
 - the signature does not verify, or the archive is unsigned (see above);
 - the same source archive was already imported;
 - the destination sub name (the archive's, or `renameTo` when given) is
   one the create form would refuse (format or reserved) or is already in
-  use — a source name that can't be used here imports under a `renameTo`;
+  use — a source name that is reserved or taken here imports under a
+  `renameTo`;
 - the importer already runs the maximum of 5 active subs (disabled subs
   don't count);
 - an ID is repeated or already in use on the destination;
@@ -460,12 +479,12 @@ Refused on the first attempt, before any write:
   a comment is its own ancestor;
 - a handle is not 64 hex, or already exists on the destination and was
   not introduced by the same source;
+- no free numeric suffix is left for a colliding pseudonym;
 - a title, body, comment or sub description exceeds the live length cap;
 - flairs, a pseudonym, `default_sort`, a modlog `action` / `target_type`
-  pair or `target_id`, or a timestamp (including `exported_at`, none may
-  be in the future) is not something plato writes;
-- manifest `forum_name` (max 200), `base_url` (max 2048) or
-  `pubkey_fingerprint` is malformed.
+  pair or `target_id`, or a timestamp is not something plato writes.
+
+The stored failure reason is at most 500 characters.
 
 Not every live write rule is applied: blank titles and bodies are
 accepted.

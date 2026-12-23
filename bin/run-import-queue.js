@@ -11,12 +11,13 @@
 // Per-job flow:
 //   1. Fetch source URL (HTTPS preferred). Refuse non-200, oversize.
 //   2. Gunzip → tar buffer (decompressed size also capped).
-//   3. Parse + verify per-file SHA-256 (transit integrity).
+//   3. Gate: verify per-file SHA-256 and check everything that needs only
+//      the archive (parseAndVerifyArchive).
 //   4. Verify the Ed25519 signature against the source origin's published
 //      key (archive-format.md → Verifying). Refuse forged/unsigned archives
 //      before any insert. The trust anchor is the pasted URL's origin.
 //   5. Check idempotence — was this exact source archive already imported?
-//   6. Open transaction; importSubArchive(); commit.
+//   6. Open transaction; save with importSubArchive(); commit.
 //   7. Emit memlog notification (import_ready or import_failed).
 // Retry up to MAX_ATTEMPTS; SLA sweep terminal-fails stuck rows.
 
@@ -112,9 +113,8 @@ try {
   const tarBuf = gunzipSync(gz, { maxOutputLength: MAX_ARCHIVE_BYTES });
   const parsed = parseAndVerifyArchive(tarBuf);
 
-  // Stamp manifest metadata onto the row regardless of what comes next —
-  // useful for memlog rendering on a later failure, and for idempotence
-  // checks if a partial run is retried.
+  // Stamped once the gate has bounded these strings, so they survive a later
+  // failure.
   recordSourceMetadata(db, job.id, {
     sourceScopeSub: parsed.manifest.scope.sub,
     sourceExportedAt: parsed.manifest.exported_at,
@@ -180,9 +180,11 @@ try {
     });
     db.exec('COMMIT');
   } catch (err) {
-    // Set only when it was COMMIT that threw; before ROLLBACK, which can throw too.
+    // Set only when it was COMMIT that threw.
     removePostFiles(result?.postFiles ?? []);
-    db.exec('ROLLBACK');
+    // SQLite rolls back by itself on some errors (disk full); a second
+    // ROLLBACK would throw and replace the error.
+    if (db.isTransaction) db.exec('ROLLBACK');
     throw err;
   }
 

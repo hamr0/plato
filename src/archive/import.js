@@ -8,36 +8,20 @@
 // signature verification, no cron. Worker (bin/run-import-queue.js) wraps
 // this with the URL fetch + queue plumbing.
 //
-// The flow:
-//   1. Read and check manifest.json, then verify per-file SHA-256 against it
-//      (transit integrity).
-//   2. Parse posts.json, comments.json, modlog.json, subs.json and votes.json,
-//      each of which the manifest must list, and check their shapes.
-//   3. Validate the contents (validateArchiveContents): the archive is wholly
-//      attacker-controlled, so any violation refuses it before any write.
-//      Modlog rows pointing at a post/comment it doesn't carry are dropped.
-//   4. Resolve destination sub name (rename_to or scope.sub); refuse if taken.
-//   5. Insert handles for every (handle, pseudonym) pair the archive
-//      references — preserving archived pseudonyms verbatim, OR appending
-//      a numeric suffix on collision (donkey-tiger → donkey-tiger-2).
-//      Imported handles are marked with imported_from_fingerprint so
-//      they're permanently unclaimable.
-//   6. Insert the sub row with imported_from_url / imported_from_fingerprint
-//      / imported_at / imported_at_source set, owner_handle = importer.
-//   7. Insert posts with original IDs and timestamps; scores start at 0.
-//   8. Insert comments with original IDs, parents first, likewise at score 0.
-//   9. Insert mod_actions with imported_from_fingerprint set so the
-//      modlog renderer can prepend "[imported]" to the action label.
-//  10. Last, write each post's .md into postsDir, rebuilt from the checked
-//      title, handle, sub, date and body.
+// Three stages:
+//   1. Unpack: read the tar and match each file's size and SHA-256 to the
+//      manifest. A failure here can be a damaged download, so it is retried.
+//   2. Gate (parseAndVerifyArchive): every check that needs only the
+//      archive, with no DB. A failure is final. Returns what the save uses.
+//   3. Save (importSubArchive): the checks that need this instance's DB,
+//      then handles, sub, posts, comments, mod actions, and last the post
+//      files, each rebuilt from the checked title, handle, sub, date and body.
 //
-// Errors abort the whole import — the caller is responsible for wrapping
-// in a transaction. We don't BEGIN here so the worker can choose its
-// own boundaries.
+// The save doesn't BEGIN, so the worker chooses the transaction boundaries.
 
 import { writeFileSync, mkdirSync, unlinkSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { sha256Hex, validateManifest } from './manifest.js';
+import { sha256Hex, validateManifest, clip } from './manifest.js';
 import { readTar } from './extract.js';
 import { recordSubImport, ACTION_TARGET_TYPES } from '../content/mod.js';
 import { TITLE_MAX, BODY_MAX, parseFrontmatter, frontmatterFor } from '../content/post.js';
@@ -46,7 +30,7 @@ import { SYSTEM_HANDLE } from '../content/spamPatterns.js';
 import { HANDLE_RE } from '../identity/pseudonym.js';
 import {
   AUTO_UNCOLLAPSE_POST_FLOOR, AUTO_UNCOLLAPSE_COMMENT_FLOOR, validateSubDescription,
-  validateSubName, assertActiveSubSlot,
+  validateSubName, validateSubNameFormat, assertActiveSubSlot,
 } from '../content/sub.js';
 import { parseFlairs, serializeFlairs } from '../content/flair.js';
 import { FLAG_THRESHOLD_FLOOR } from '../content/flag.js';
@@ -68,6 +52,14 @@ const FINGERPRINT_RE = /^sha256:[0-9a-f]{64}$/;
 const UNSIGNED_SOURCE = 'unsigned';
 const FORUM_NAME_MAX = 200;
 const BASE_URL_MAX = 2048;
+// Date.parse accepts trailing parenthesised text, so the length is bounded.
+const EXPORTED_AT_MAX = 40;
+// Posts, comments and modlog rows together. Bounds how long the save holds the
+// write lock: about 2 s for 50,000 posts, and live writes fail at 5 s.
+export const IMPORT_ITEM_MAX = 50_000;
+// A post file before decoding: BODY_MAX 3-byte characters and the header are
+// well under this.
+export const POST_FILE_MAX_BYTES = 256 * 1024;
 
 // Clamp a per-sub spam-defense value from the manifest up to this
 // instance's floor. The source instance may have run with looser
@@ -94,19 +86,17 @@ function clampToFloor(value, floor) {
 //
 // PRD §Cross-instance imports — Identity model.
 //
-// Returns { value, disambiguated: boolean }. Throws only on extreme
-// collision exhaustion (>100 attempts), which is operationally
-// impossible at hobby scale.
-export function pseudonymForImport(db, archivedPseudonym) {
+// Returns { value, disambiguated: boolean }. Refuses past suffix -99.
+export function pseudonymForImport(db, archivedPseudonym, firstSuffix = 2) {
   const existing = db.prepare('SELECT 1 FROM handles WHERE pseudonym = ?').get(archivedPseudonym);
   if (!existing) return { value: archivedPseudonym, disambiguated: false };
 
-  for (let i = 2; i < 100; i++) {
+  for (let i = firstSuffix; i < 100; i++) {
     const candidate = `${archivedPseudonym}-${i}`;
     const collide = db.prepare('SELECT 1 FROM handles WHERE pseudonym = ?').get(candidate);
     if (!collide) return { value: candidate, disambiguated: true };
   }
-  throw new Error(`pseudonymForImport: disambiguation exhausted for ${archivedPseudonym}`);
+  return refuse(`pseudonym disambiguation exhausted for ${archivedPseudonym}`);
 }
 
 const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
@@ -114,66 +104,6 @@ const isObject = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
 function parseJson(entries, path) {
   try { return JSON.parse(entries.get(path).toString('utf8')); }
   catch { return refuse(`${path} is not valid JSON`); }
-}
-
-// Parse the archive bytes into the canonical structures + verify per-file
-// SHA-256s against the manifest. Returns
-// { manifest, sub, posts, comments, modlog, votes, postBodies: Map<id, Buffer> }.
-// Throws on schema, hash, or shape failure. A tar, size or hash failure can be
-// a damaged download, so only those leave err.terminal unset.
-export function parseAndVerifyArchive(tarBuf) {
-  const entries = readTar(tarBuf);
-
-  if (!entries.has('manifest.json')) refuse('archive has no manifest.json');
-  const manifest = parseJson(entries, 'manifest.json');
-  try { validateManifest(manifest); }
-  catch (err) { refuse(err.message); }
-  if (manifest.kind !== 'sub') {
-    refuse(`only kind=sub archives are importable (got kind=${manifest.kind})`);
-  }
-
-  // Verify hashes for every file the manifest claims.
-  for (const f of manifest.files) {
-    const e = entries.get(f.path);
-    if (!e) refuse(`manifest references missing file ${f.path}`);
-    if (e.length !== f.size) {
-      throw new Error(`import: ${f.path} size mismatch (manifest=${f.size}, actual=${e.length})`);
-    }
-    if (sha256Hex(e) !== f.sha256) {
-      throw new Error(`import: ${f.path} sha256 mismatch — archive corrupt`);
-    }
-  }
-  // Only a listed file has been hash-checked.
-  const listed = new Set(manifest.files.map((f) => f.path));
-  for (const path of DATA_FILES) {
-    if (!listed.has(path)) refuse(`manifest does not list ${path}`);
-  }
-
-  const [subs, posts, comments, modlog, votes] = DATA_FILES.map((path) => parseJson(entries, path));
-  if (!Array.isArray(subs) || subs.length !== 1) {
-    refuse(`subs.json must have exactly one entry (got ${Array.isArray(subs) ? subs.length : 'non-array'})`);
-  }
-  const sub = subs[0];
-  if (!isObject(sub)) refuse('subs.json entry is not an object');
-  if (sub.name !== manifest.scope.sub) {
-    refuse(`subs.json[0].name does not match manifest.scope.sub (${manifest.scope.sub})`);
-  }
-  for (const [path, rows] of [['posts.json', posts], ['comments.json', comments], ['modlog.json', modlog]]) {
-    if (!Array.isArray(rows) || !rows.every(isObject)) refuse(`${path} is not a list of objects`);
-  }
-  if (!isObject(votes)) refuse('votes.json is not an object');
-
-  const postBodies = new Map();
-  for (const p of posts) {
-    // post.id flows into an on-disk path (postFilePathFor) and a tar-entry
-    // lookup, so it is checked before either.
-    checkId(p.id, 'post', CONTENT_ID_RE);
-    const path = `posts/${p.id}.md`;
-    if (!listed.has(path)) refuse(`${path} is referenced in posts.json but not listed in the manifest`);
-    postBodies.set(p.id, entries.get(path));
-  }
-
-  return { manifest, sub, posts, comments, modlog, votes, postBodies };
 }
 
 function postFilePathFor(post) {
@@ -185,7 +115,7 @@ function postFilePathFor(post) {
   return `posts/${ymd}-${post.id}.md`;
 }
 
-// Refusals here are a property of the archive's bytes, so a retry can't help.
+// A refusal a retry can't change.
 function refuse(reason) {
   const err = new Error(`import: ${reason}`);
   err.terminal = true;
@@ -193,8 +123,19 @@ function refuse(reason) {
 }
 
 function checkTimestamp(value, now, label) {
-  if (!Number.isInteger(value) || value < 0 || value > now) {
-    refuse(`${label} is not a valid past timestamp`);
+  const wellFormed = Number.isInteger(value) && value >= 0;
+  if (wellFormed && value <= now) return;
+  const err = new Error(`import: ${label} is not a valid past timestamp`);
+  // A source clock slightly ahead of ours is valid by a later attempt.
+  err.clockSkew = wellFormed;
+  throw err;
+}
+
+// Every gate failure is final unless it is only our clock being behind.
+function gated(fn) {
+  try { return fn(); } catch (err) {
+    if (!err.clockSkew) err.terminal = true;
+    throw err;
   }
 }
 
@@ -222,9 +163,13 @@ function checkPseudonym(value, handle) {
   }
 }
 
-// Run a live write-path validator, turning its error into a refusal.
+// Run a live write-path validator, turning its error into a refusal. A
+// database error is not one, and stays retryable.
 function accept(label, fn) {
-  try { return fn(); } catch (err) { return refuse(`${label}: ${err.message}`); }
+  try { return fn(); } catch (err) {
+    if (err.code === 'ERR_SQLITE_ERROR') throw err;
+    return refuse(`${label}: ${err.message}`);
+  }
 }
 
 // The post body as the live path counts it: frontmatter stripped exactly as
@@ -235,14 +180,6 @@ function archivedPostBody(buf) {
     .replace(/\r\n/g, '\n')
     .replace(/^\n/, '')
     .replace(/\n$/, '');
-}
-
-function checkManifest(manifest, now) {
-  const { forum_name: forumName, base_url: baseUrl, pubkey_fingerprint: fp } = manifest.instance;
-  checkTimestamp(Date.parse(manifest.exported_at), now, 'manifest exported_at');
-  checkText(forumName, FORUM_NAME_MAX, 'manifest forum_name');
-  checkText(baseUrl, BASE_URL_MAX, 'manifest base_url');
-  if (fp != null && !FINGERPRINT_RE.test(fp)) refuse('manifest pubkey_fingerprint is malformed');
 }
 
 // Orders comments so each parent precedes its replies, whatever their
@@ -259,25 +196,75 @@ function parentsFirst(comments) {
   return ordered;
 }
 
+// manifest.json: its shape, and the fields that get stored.
+function readManifest(entries, now) {
+  if (!entries.has('manifest.json')) refuse('archive has no manifest.json');
+  const manifest = parseJson(entries, 'manifest.json');
+  validateManifest(manifest);
+  if (manifest.kind !== 'sub') {
+    refuse(`only kind=sub archives are importable (got kind=${manifest.kind})`);
+  }
+  const { forum_name: forumName, base_url: baseUrl, pubkey_fingerprint: fp } = manifest.instance;
+  checkText(forumName, FORUM_NAME_MAX, 'manifest forum_name');
+  checkText(baseUrl, BASE_URL_MAX, 'manifest base_url');
+  if (fp != null && !FINGERPRINT_RE.test(fp)) refuse('manifest pubkey_fingerprint is malformed');
+  // Format only: a reserved name can still import under rename_to.
+  accept('manifest scope.sub', () => validateSubNameFormat(manifest.scope.sub));
+  checkText(manifest.exported_at, EXPORTED_AT_MAX, 'manifest exported_at');
+  checkTimestamp(Date.parse(manifest.exported_at), now, 'manifest exported_at');
+  for (const f of manifest.files) {
+    if (!entries.has(f.path)) refuse(`manifest references missing file ${clip(f.path)}`);
+  }
+  return manifest;
+}
+
 // Everything in an archive is chosen by whoever built it, and a valid
 // signature only says which origin served it. A row may refer only to other
-// rows in the same archive (a modlog row also to a handle or the sub), must
-// not speak for a local identity, and is held to the caps, id formats and
-// field values in docs/02-features/archive-format.md → Import. That is not
-// every live write rule: blank titles and bodies are accepted.
-//
-// Returns what the insert should use where that differs from the archive:
-// { description, flairs, bodies (post id → body), comments (parents first),
-// modlog }.
-function validateArchiveContents(db, parsed, sourceMark, now) {
-  const { manifest, sub, posts, comments, modlog, postBodies } = parsed;
-  checkManifest(manifest, now);
+// rows in the same archive (a modlog row also to a handle or the sub) and is
+// held to the caps, id formats and field values in
+// docs/02-features/archive-format.md → Import. That is not every live write
+// rule: blank titles and bodies are accepted.
+function checkContents(entries, manifest, now) {
+  // Only a listed file has been hash-checked.
+  const listed = new Set(manifest.files.map((f) => f.path));
+  for (const path of DATA_FILES) {
+    if (!listed.has(path)) refuse(`manifest does not list ${path}`);
+  }
+
+  const [subs, posts, comments, modlog, votes] = DATA_FILES.map((path) => parseJson(entries, path));
+  if (!Array.isArray(subs) || subs.length !== 1) {
+    refuse(`subs.json must have exactly one entry (got ${Array.isArray(subs) ? subs.length : 'non-array'})`);
+  }
+  const sub = subs[0];
+  if (!isObject(sub)) refuse('subs.json entry is not an object');
+  if (sub.name !== manifest.scope.sub) {
+    refuse(`subs.json[0].name does not match manifest.scope.sub (${manifest.scope.sub})`);
+  }
+  for (const [path, rows] of [['posts.json', posts], ['comments.json', comments], ['modlog.json', modlog]]) {
+    if (!Array.isArray(rows) || !rows.every(isObject)) refuse(`${path} is not a list of objects`);
+  }
+  if (!isObject(votes)) refuse('votes.json is not an object');
+  if (posts.length + comments.length + modlog.length > IMPORT_ITEM_MAX) {
+    refuse(`archive has more than ${IMPORT_ITEM_MAX} posts, comments and modlog rows`);
+  }
+
+  const postFiles = new Map();
+  for (const p of posts) {
+    // post.id flows into an on-disk path (postFilePathFor) and a tar-entry
+    // lookup, so it is checked before either.
+    checkId(p.id, 'post', CONTENT_ID_RE);
+    const path = `posts/${p.id}.md`;
+    if (!listed.has(path)) refuse(`${path} is referenced in posts.json but not listed in the manifest`);
+    const file = entries.get(path);
+    if (file.length > POST_FILE_MAX_BYTES) refuse(`${path} exceeds ${POST_FILE_MAX_BYTES} bytes`);
+    postFiles.set(p.id, file);
+  }
 
   // handle → may it be SYSTEM_HANDLE (only as the acting mod of a modlog row)
-  const handles = new Map();
+  const namedHandles = new Map();
   const useHandle = (h, systemOk = false) => {
     if (typeof h !== 'string' || h.length === 0) refuse('archive has a missing or malformed handle');
-    handles.set(h, (handles.get(h) ?? true) && systemOk);
+    namedHandles.set(h, (namedHandles.get(h) ?? true) && systemOk);
   };
   const useAuthor = (h, pseudonym, systemOk = false) => {
     useHandle(h, systemOk);
@@ -300,7 +287,7 @@ function validateArchiveContents(db, parsed, sourceMark, now) {
     useAuthor(p.handle, p.pseudonym);
     checkTimes(p, now, 'post');
     checkText(p.title, TITLE_MAX, 'post title');
-    const body = archivedPostBody(postBodies.get(p.id));
+    const body = archivedPostBody(postFiles.get(p.id));
     checkText(body, BODY_MAX, 'post body');
     bodies.set(p.id, body);
   }
@@ -338,8 +325,49 @@ function validateArchiveContents(db, parsed, sourceMark, now) {
     return tooLong ? { ...a, reason: null } : a;
   });
 
+  for (const [table, rows] of [['posts', posts], ['comments', comments], ['mod_actions', kept]]) {
+    if (new Set(rows.map((r) => r.id)).size !== rows.length) refuse(`archive repeats an id in ${table}`);
+  }
+
+  // handle → archived pseudonym, for every handle the save will store.
+  const authors = new Map();
+  const addAuthor = (h, pseudonym) => authors.set(h, pseudonym ?? h.slice(0, 8));
+  for (const p of posts) addAuthor(p.handle, p.pseudonym);
+  for (const c of comments) addAuthor(c.handle, c.pseudonym);
+  for (const a of kept) {
+    if (a.mod_handle && !authors.has(a.mod_handle)) addAuthor(a.mod_handle, a.mod_pseudonym);
+  }
+  if (sub.owner_handle && !authors.has(sub.owner_handle)) addAuthor(sub.owner_handle, sub.owner_pseudonym);
+
+  return {
+    manifest, sub, posts, comments: parentsFirst(comments), modlog: kept,
+    description, flairs, bodies, authors, namedHandles,
+  };
+}
+
+// The gate: unpack and check an archive, without a DB. Returns what
+// importSubArchive saves. A thrown error has err.terminal set unless a retry
+// could pass: a damaged tar, a size or hash mismatch, or a timestamp ahead of
+// our clock.
+export function parseAndVerifyArchive(tarBuf, { now = Date.now() } = {}) {
+  const entries = readTar(tarBuf);
+  const manifest = gated(() => readManifest(entries, now));
+  for (const f of manifest.files) {
+    const e = entries.get(f.path);
+    if (e.length !== f.size) {
+      throw new Error(`import: ${clip(f.path)} size mismatch (manifest=${f.size}, actual=${e.length})`);
+    }
+    if (sha256Hex(e) !== f.sha256) {
+      throw new Error(`import: ${clip(f.path)} sha256 mismatch — archive corrupt`);
+    }
+  }
+  return gated(() => checkContents(entries, manifest, now));
+}
+
+// The checks that depend on what this instance already holds.
+function checkAgainstDb(db, { posts, comments, modlog, namedHandles }, sourceMark) {
   const local = db.prepare('SELECT imported_from_fingerprint AS fp FROM handles WHERE handle = ?');
-  for (const [h, systemOk] of handles) {
+  for (const [h, systemOk] of namedHandles) {
     if (h === SYSTEM_HANDLE && systemOk) continue;
     const row = local.get(h);
     // Only a handle this same source introduced may be spoken for again.
@@ -348,15 +376,11 @@ function validateArchiveContents(db, parsed, sourceMark, now) {
     }
   }
 
-  for (const [table, rows] of [['posts', posts], ['comments', comments], ['mod_actions', kept]]) {
-    const ids = rows.map((r) => r.id);
-    if (new Set(ids).size !== ids.length) refuse(`archive repeats an id in ${table}`);
+  for (const [table, rows] of [['posts', posts], ['comments', comments], ['mod_actions', modlog]]) {
     const taken = db.prepare(`SELECT 1 FROM ${table} WHERE id IN (SELECT value FROM json_each(?)) LIMIT 1`)
-      .get(JSON.stringify(ids));
+      .get(JSON.stringify(rows.map((r) => r.id)));
     if (taken) refuse(`an id in ${table} already exists on this instance`);
   }
-
-  return { description, flairs, bodies, comments: parentsFirst(comments), modlog: kept };
 }
 
 // Best effort: the failure that led here is the one to report.
@@ -375,29 +399,30 @@ function httpUrlOrNull(value) {
   }
 }
 
-// Insert a single sub-archive into `db`. Caller wraps in a transaction.
+// Save a checked archive (parseAndVerifyArchive) into `db`. Caller wraps in a
+// transaction.
 //
 // Returns { subName, postFiles, counts: {handles, posts, comments, modActions,
 // disambiguated} }. postFiles is what was written to disk: a caller whose
 // COMMIT fails passes it to removePostFiles.
-// Throws on:
-//   - contents validateArchiveContents refuses, including a post/comment/
-//     mod_action ID that already exists here (err.terminal),
+// Refuses with err.terminal:
+//   - a local handle, or a post/comment/mod_action ID that exists here,
 //   - a destination sub name (the archive's, or renameTo) that the create
 //     form would refuse or that is taken, or an importer already at the
-//     active-sub cap (err.terminal),
-//   - pseudonym suffix exhaustion (extremely rare).
+//     active-sub cap,
+//   - pseudonym suffix exhaustion.
+// Any other error is a technical failure and leaves err.terminal unset.
 //
 // `sourceUrl` is the URL the worker actually fetched (the chain-of-
 // custody record). Stored as subs.imported_from_url so the imported
 // banner can display where the bytes came from. Optional — falls back
 // to the manifest's instance.base_url when that is an http(s) URL.
 export function importSubArchive(db, { parsed, postsDir, importerHandle, renameTo = null, sourceUrl = null, now = Date.now() }) {
-  const { manifest, sub, posts, comments } = parsed;
+  const { manifest, sub, posts, comments, modlog, description, flairs, bodies, authors } = parsed;
   const sourceFp = manifest.instance.pubkey_fingerprint ?? null;
   const sourceMark = sourceFp ?? UNSIGNED_SOURCE;
 
-  const { description, flairs, bodies, comments: orderedComments, modlog } = validateArchiveContents(db, parsed, sourceMark, now);
+  checkAgainstDb(db, parsed, sourceMark);
 
   // 1. Resolve destination name.
   const destName = renameTo ?? sub.name;
@@ -410,37 +435,24 @@ export function importSubArchive(db, { parsed, postsDir, importerHandle, renameT
   // 2. Insert handles for every author that appears in the archive.
   // Uses pseudonymForImport for collision handling. A handle that already
   // exists here is SYSTEM_HANDLE or came from an earlier import of the same
-  // source (validateArchiveContents refuses all others); don't double-insert.
-  const handlesNeeded = new Set();
-  for (const p of posts) handlesNeeded.add(p.handle);
-  for (const c of comments) handlesNeeded.add(c.handle);
-  for (const a of modlog) if (a.mod_handle) handlesNeeded.add(a.mod_handle);
-  if (sub.owner_handle) handlesNeeded.add(sub.owner_handle);
-
-  const archivedPseudonyms = new Map(); // handle → archived pseudonym
-  for (const p of posts) archivedPseudonyms.set(p.handle, p.pseudonym ?? p.handle.slice(0, 8));
-  for (const c of comments) archivedPseudonyms.set(c.handle, c.pseudonym ?? c.handle.slice(0, 8));
-  for (const a of modlog) {
-    if (a.mod_handle && !archivedPseudonyms.has(a.mod_handle)) {
-      archivedPseudonyms.set(a.mod_handle, a.mod_pseudonym ?? a.mod_handle.slice(0, 8));
-    }
-  }
-  if (sub.owner_handle && !archivedPseudonyms.has(sub.owner_handle)) {
-    archivedPseudonyms.set(sub.owner_handle, sub.owner_pseudonym ?? sub.owner_handle.slice(0, 8));
-  }
-
+  // source (checkAgainstDb refuses all others); don't double-insert.
   let disambiguatedCount = 0;
   let insertedHandles = 0;
   const handleInsert = db.prepare(
     `INSERT INTO handles (handle, pseudonym, first_seen_at, imported_from_fingerprint)
      VALUES (?, ?, ?, ?)`
   );
-  for (const h of handlesNeeded) {
+  // Suffixes below the last one taken are still taken, so the search resumes
+  // there; rescanning from -2 for every author holds the write lock for long.
+  const nextSuffix = new Map();
+  for (const [h, archivedPs] of authors) {
     const exists = db.prepare('SELECT 1 FROM handles WHERE handle = ?').get(h);
     if (exists) continue;
-    const archivedPs = archivedPseudonyms.get(h) ?? h.slice(0, 8);
-    const { value: ps, disambiguated } = pseudonymForImport(db, archivedPs);
-    if (disambiguated) disambiguatedCount++;
+    const { value: ps, disambiguated } = pseudonymForImport(db, archivedPs, nextSuffix.get(archivedPs));
+    if (disambiguated) {
+      disambiguatedCount++;
+      nextSuffix.set(archivedPs, Number(ps.slice(archivedPs.length + 1)) + 1);
+    }
     handleInsert.run(h, ps, now, sourceMark);
     insertedHandles++;
   }
@@ -528,7 +540,7 @@ export function importSubArchive(db, { parsed, postsDir, importerHandle, renameT
        score, edited_at, collapsed_at, removed_at, score_at_collapse
      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
-  for (const c of orderedComments) {
+  for (const c of comments) {
     commentInsert.run(
       c.id, c.post_id, c.parent_comment_id ?? null, c.handle, c.body, c.created_at,
       0, c.edited_at ?? null,

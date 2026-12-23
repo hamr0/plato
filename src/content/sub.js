@@ -62,7 +62,7 @@ export function validateStickyNote(note) {
   return note;
 }
 
-export function validateSubName(name) {
+export function validateSubNameFormat(name) {
   if (typeof name !== 'string') {
     throw new Error('sub name must be a string');
   }
@@ -72,6 +72,10 @@ export function validateSubName(name) {
   if (!NAME_RE.test(name)) {
     throw new Error('sub name must be lowercase alphanumeric with hyphens (no leading/trailing hyphen)');
   }
+}
+
+export function validateSubName(name) {
+  validateSubNameFormat(name);
   if (RESERVED_SUB_NAMES.has(name)) {
     throw new Error(`sub name "${name}" is reserved`);
   }
