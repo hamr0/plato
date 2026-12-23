@@ -52,10 +52,12 @@ const FINGERPRINT_RE = /^sha256:[0-9a-f]{64}$/;
 const UNSIGNED_SOURCE = 'unsigned';
 const FORUM_NAME_MAX = 200;
 const BASE_URL_MAX = 2048;
-// Date.parse accepts trailing parenthesised text, so the length is bounded.
+// Date.parse accepts strings of any length (a long fraction of a second is
+// one way), so the length is bounded.
 const EXPORTED_AT_MAX = 40;
 // Posts, comments and modlog rows together. Bounds how long the save holds the
-// write lock: about 2 s for 50,000 posts, and live writes fail at 5 s.
+// write lock, without keeping it under the 5 s busy timeout: on a slow disk a
+// full-size save can take longer, and live writes fail while it runs.
 export const IMPORT_ITEM_MAX = 50_000;
 // A post file before decoding: BODY_MAX 3-byte characters and the header are
 // well under this.

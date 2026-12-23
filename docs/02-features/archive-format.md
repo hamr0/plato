@@ -477,8 +477,10 @@ while checking the archive is final too.
 - an ID is repeated or already in use on the destination;
 - a comment or its parent is not in the archive (or not on that post), or
   a comment is its own ancestor;
-- a handle is not 64 hex, or already exists on the destination and was
-  not introduced by the same source;
+- an author, the sub owner or an acting mod has a handle that is not 64
+  hex; a modlog row's handle target is not non-empty text of at most 64
+  characters (hex is not required there); or any of these handles already
+  exists on the destination and was not introduced by the same source;
 - no free numeric suffix is left for a colliding pseudonym;
 - a title, body, comment or sub description exceeds the live length cap;
 - flairs, a pseudonym, `default_sort`, a modlog `action` / `target_type`

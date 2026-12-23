@@ -48,6 +48,7 @@ When adding a new spam knob:
 - **Don't add error handling for impossible scenarios.** Trust internal code and framework guarantees. Validate at system boundaries (HTTP input, external feeds), not internal calls.
 - **Don't add backwards-compat shims for code that isn't shipped yet.** Plato is pre-v1; rename freely.
 - **Default to no comments.** Add one only when the *why* is non-obvious (a hidden constraint, a workaround, behavior that would surprise a reader). Don't explain *what* well-named identifiers already say.
+- **Reviews report realistic problems.** A finding counts only if it can happen to a normal user or operator by accident, or lets an attacker harm other people: their content, their identity, spam on shared pages, or an outage that lasts. Something that only affects the attacker's own sub, or slows things briefly, is not reported.
 
 ## When in doubt
 

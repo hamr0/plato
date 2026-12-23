@@ -1360,7 +1360,7 @@ test('parseAndVerifyArchive: a timestamp ahead of our clock is retried, a malfor
   }
   for (const set of [
     (d) => { d.manifest.exported_at = '2026-99-99Tx'; },
-    (d) => { d.manifest.exported_at = `2026-05-06T00:00:00.000Z (${'x'.repeat(100)})`; },
+    (d) => { d.manifest.exported_at = `2026-05-06T00:00:00.${'0'.repeat(100)}Z`; },
     (d) => { d.posts[0].created_at = -1; },
     (d) => { d.posts[0].created_at = 1.5; },
   ]) {
