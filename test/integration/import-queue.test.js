@@ -2,7 +2,10 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, readFileSync, writeFileSync, readdirSync } from 'node:fs';
+import {
+  mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync, readdirSync, existsSync, symlinkSync,
+} from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,6 +31,10 @@ import {
 import { submitDraft, finalizeDraft, editPost, TITLE_MAX, BODY_MAX } from '../../src/content/post.js';
 import { addComment, COMMENT_BODY_MAX } from '../../src/content/comment.js';
 import { recordAction } from '../../src/content/mod.js';
+import {
+  setSubFlairs, setSubDescription, SUB_DESCRIPTION_MAX, MAX_ACTIVE_SUBS_PER_OWNER,
+} from '../../src/content/sub.js';
+import { FLAIR_LABEL_MAX } from '../../src/content/flair.js';
 import { SYSTEM_HANDLE } from '../../src/content/spamPatterns.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -435,7 +442,7 @@ test('importSubArchive: round-trip — exported sub re-emerges on a fresh instan
     const postRow = destDb.prepare('SELECT * FROM posts WHERE id = ?').get('post01');
     assert.equal(postRow.sub_name, 'lobby');
     assert.equal(postRow.handle, ALICE);
-    assert.equal(postRow.score, 1.5);
+    assert.equal(postRow.score, 0, 'votes do not travel');
     // Post body is on disk under the dest postsDir (file_path follows YYYY-MM-DD shape).
     const onDisk = readFileSync(resolve(destPostsDir, postRow.file_path.replace(/^posts\//, '')), 'utf8');
     assert.match(onDisk, /hello world/);
@@ -448,28 +455,6 @@ test('importSubArchive: round-trip — exported sub re-emerges on a fresh instan
     const action = destDb.prepare('SELECT * FROM mod_actions WHERE id = ?').get('mod01');
     assert.equal(action.action, 'collapse');
     assert.match(action.imported_from_fingerprint, /^sha256:/);
-  } finally {
-    rmSync(srcPostsDir, { recursive: true, force: true });
-    rmSync(destPostsDir, { recursive: true, force: true });
-    sourceDb.close();
-    destDb.close();
-  }
-});
-
-test('importSubArchive: refuses on destination sub name conflict', async () => {
-  const { tar, postsDir: srcPostsDir, sourceDb } = await buildFixtureArchive('lobby');
-  const destDb = memDb();
-  const destPostsDir = mkdtempSync(join(tmpdir(), 'plato-importtest-dest-'));
-  const importerHandle = 'c'.repeat(64);
-  ensureHandle(destDb, importerHandle, 'importer-pseudo');
-  try {
-    // Pre-seed a sub with the same name on the destination.
-    destDb.prepare('INSERT INTO subs (name, owner_handle, created_at) VALUES (?, ?, ?)').run('lobby', importerHandle, Date.now());
-    const parsed = parseAndVerifyArchive(tar);
-    assert.throws(
-      () => importSubArchive(destDb, { parsed, postsDir: destPostsDir, importerHandle }),
-      /already in use/
-    );
   } finally {
     rmSync(srcPostsDir, { recursive: true, force: true });
     rmSync(destPostsDir, { recursive: true, force: true });
@@ -704,13 +689,14 @@ async function parsedFixture(t, fingerprint) {
 }
 
 // No transaction on purpose: a refusal has to come before the first write.
-async function assertRefused(t, mutate, pattern) {
+async function assertRefused(t, mutate, pattern, { renameTo = null, setup = () => {} } = {}) {
   const dest = hostileFixture(t);
+  setup(dest);
   const parsed = await parsedFixture(t);
   mutate(parsed);
   const before = snapshot(dest);
   assert.throws(
-    () => importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER }),
+    () => importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER, renameTo }),
     (err) => {
       assert.match(err.message, pattern);
       assert.equal(err.terminal, true, 'refusal must not be retried');
@@ -769,13 +755,9 @@ test('importSubArchive: refuses titles and bodies the live write paths would rej
   await assertRefused(t, (p) => { p.comments[0].body = null; }, /comment body is not text/);
 });
 
-test('importSubArchive: refuses non-numeric scores and impossible timestamps', async (t) => {
-  const score = /is not a number/;
+test('importSubArchive: refuses impossible timestamps', async (t) => {
   const time = /not a valid past timestamp/;
   const future = Date.now() + 86_400_000;
-  await assertRefused(t, (p) => { p.posts[0].score = '999'; }, score);
-  await assertRefused(t, (p) => { p.comments[0].score = Infinity; }, score);
-  await assertRefused(t, (p) => { p.comments[0].score_at_collapse = 'x'; }, score);
   await assertRefused(t, (p) => { p.posts[0].created_at = future; }, time);
   await assertRefused(t, (p) => { p.comments[0].created_at = -1; }, time);
   await assertRefused(t, (p) => { p.comments[0].edited_at = 1.5; }, time);
@@ -785,22 +767,274 @@ test('importSubArchive: refuses non-numeric scores and impossible timestamps', a
   await assertRefused(t, (p) => { p.sub.created_at = future; }, time);
 });
 
-test('importSubArchive: a colliding post id never touches the local post file', async (t) => {
+test('importSubArchive: an id that already exists here is a terminal refusal', async (t) => {
+  const taken = /already exists on this instance/;
+  await assertRefused(t, (p) => {
+    // Same id and date as the victim's post → same file_path.
+    Object.assign(p.posts[0], { id: 'victim01', created_at: ts(1) });
+    p.postBodies.set('victim01', p.postBodies.get('post01'));
+    p.comments = [];
+    p.modlog = [];
+  }, taken);
+  await assertRefused(t, (p) => { p.comments = [{ ...p.comments[0], id: 'victimc1' }]; p.modlog = []; }, taken);
+  const dest = hostileFixture(t);
+  dest.db.prepare(
+    `INSERT INTO mod_actions (id, sub_name, mod_handle, action, target_type, target_id, created_at)
+     VALUES ('mod01', 'victim-sub', ?, 'collapse', 'post', 'victim01', ?)`
+  ).run(VICTIM, ts(3));
+  const parsed = await parsedFixture(t);
+  const before = snapshot(dest);
+  assert.throws(
+    () => importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER }),
+    (err) => err.terminal === true && taken.test(err.message),
+  );
+  assert.deepEqual(snapshot(dest), before);
+});
+
+test('importSubArchive: refuses an archive that repeats an id', async (t) => {
+  const repeats = /repeats an id/;
+  await assertRefused(t, (p) => { p.posts.push({ ...p.posts[0] }); }, repeats);
+  await assertRefused(t, (p) => { p.comments.push({ ...p.comments[0] }); }, repeats);
+  await assertRefused(t, (p) => { p.modlog.push({ ...p.modlog[0] }); }, repeats);
+});
+
+// A reply dated before its parent passes validation and then trips the
+// parent foreign key, after the post rows are in.
+test('importSubArchive: a failed insert leaves no post files', async (t) => {
   const dest = hostileFixture(t);
   const parsed = await parsedFixture(t);
-  // Same id and date as the victim's post → same file_path.
-  Object.assign(parsed.posts[0], { id: 'victim01', created_at: ts(1) });
-  parsed.postBodies.set('victim01', parsed.postBodies.get('post01'));
-  parsed.comments = [];
-  parsed.modlog = [];
+  parsed.comments[1].created_at = ts(1);
   const before = snapshot(dest);
   dest.db.exec('BEGIN');
   assert.throws(
     () => importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER }),
-    /UNIQUE constraint failed/,
+    /FOREIGN KEY/,
   );
   dest.db.exec('ROLLBACK');
   assert.deepEqual(snapshot(dest), before);
+});
+
+test('importSubArchive: a failed file write removes the files already written', async (t) => {
+  const dest = hostileFixture(t);
+  const parsed = await parsedFixture(t);
+  parsed.posts.push({ ...parsed.posts[0], id: 'post02' });
+  parsed.postBodies.set('post02', parsed.postBodies.get('post01'));
+  // A directory where the second post's file belongs.
+  mkdirSync(join(dest.dir, '2026-05-06-post02.md'));
+  dest.db.exec('BEGIN');
+  assert.throws(
+    () => importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER }),
+    // The write's own error, not the one from failing to unlink a directory.
+    (err) => err.code === 'EISDIR' && err.syscall !== 'unlink',
+  );
+  dest.db.exec('ROLLBACK');
+  assert.deepEqual(readdirSync(dest.dir).sort(), ['2026-05-06-post02.md', VICTIM_FILE].sort());
+});
+
+// /dev/full stands in for a disk that fills partway through a file.
+test('importSubArchive: the file whose write failed is removed too', { skip: !existsSync('/dev/full') }, async (t) => {
+  const dest = hostileFixture(t);
+  const parsed = await parsedFixture(t);
+  parsed.posts.push({ ...parsed.posts[0], id: 'post02' });
+  parsed.postBodies.set('post02', parsed.postBodies.get('post01'));
+  symlinkSync('/dev/full', join(dest.dir, '2026-05-06-post02.md'));
+  dest.db.exec('BEGIN');
+  assert.throws(
+    () => importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER }),
+    (err) => err.code === 'ENOSPC',
+  );
+  dest.db.exec('ROLLBACK');
+  assert.deepEqual(readdirSync(dest.dir), [VICTIM_FILE]);
+});
+
+test('importSubArchive: a destination name already taken is a terminal refusal', async (t) => {
+  const taken = /already in use/;
+  await assertRefused(t, (p) => { p.sub.name = 'victim-sub'; }, taken);
+  await assertRefused(t, () => {}, taken, { renameTo: 'victim-sub' });
+});
+
+test('importSubArchive: refuses a sub name the create form would, from the archive or rename_to', async (t) => {
+  for (const name of ['admin', 'system', '-bad-', 'bad-']) {
+    await assertRefused(t, (p) => { p.sub.name = name; }, /sub name/);
+    await assertRefused(t, () => {}, /sub name/, { renameTo: name });
+  }
+});
+
+test('importSubArchive: a reserved archive name imports under a valid rename_to', async (t) => {
+  const dest = hostileFixture(t);
+  const parsed = await parsedFixture(t);
+  parsed.sub.name = 'admin';
+  const result = importSubArchive(dest.db, {
+    parsed, postsDir: dest.dir, importerHandle: IMPORTER, renameTo: 'admin-archive',
+  });
+  assert.equal(result.subName, 'admin-archive');
+});
+
+test('importSubArchive: the active-sub cap applies, and a disabled sub frees a slot', async (t) => {
+  const own = ({ db }) => {
+    for (let i = 0; i < MAX_ACTIVE_SUBS_PER_OWNER; i++) {
+      db.prepare('INSERT INTO subs (name, owner_handle, created_at) VALUES (?, ?, ?)').run(`mine-${i}`, IMPORTER, ts(0));
+    }
+  };
+  await assertRefused(t, () => {}, /already run \d+ active subs/, { setup: own });
+
+  const dest = hostileFixture(t);
+  own(dest);
+  dest.db.prepare("UPDATE subs SET disabled_at = ? WHERE name = 'mine-0'").run(ts(1));
+  const parsed = await parsedFixture(t);
+  assert.equal(importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER }).subName, 'lobby');
+});
+
+test('importSubArchive: scores do not travel, and a collapsed row restarts from 0', async (t) => {
+  const dest = hostileFixture(t);
+  const parsed = await parsedFixture(t);
+  Object.assign(parsed.posts[0], { score: 999999, collapsed_at: ts(30), score_at_collapse: -999999 });
+  Object.assign(parsed.comments[0], { score: '999', collapsed_at: ts(30), score_at_collapse: 'x' });
+  Object.assign(parsed.comments[1], { score: 999, score_at_collapse: -999 });
+  importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER });
+  const row = (table, id) => ({ ...dest.db.prepare(`SELECT score, score_at_collapse FROM ${table} WHERE id = ?`).get(id) });
+  assert.deepEqual(row('posts', 'post01'), { score: 0, score_at_collapse: 0 });
+  assert.deepEqual(row('comments', 'comm01'), { score: 0, score_at_collapse: 0 });
+  assert.deepEqual(row('comments', 'comm02'), { score: 0, score_at_collapse: null });
+});
+
+test('importSubArchive: skips modlog rows whose post or comment is not in the archive', async (t) => {
+  const dest = hostileFixture(t);
+  const parsed = await parsedFixture(t);
+  const extra = (id, targetType, targetId) => ({
+    ...parsed.modlog[0], id, action: 'remove', target_type: targetType, target_id: targetId,
+  });
+  parsed.modlog.push(extra('mod02', 'post', 'victim01'), extra('mod03', 'comment', 'victimc1'), extra('mod04', 'post', 'gone'));
+  // A skipped row's mod must not leave a handle behind.
+  parsed.modlog[1].mod_handle = '9'.repeat(64);
+  const result = importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER });
+  assert.equal(result.counts.modActions, 1);
+  assert.deepEqual(
+    dest.db.prepare("SELECT id FROM mod_actions WHERE action != 'import'").all().map((r) => r.id), ['mod01'],
+  );
+  assert.equal(dest.db.prepare('SELECT 1 FROM handles WHERE handle = ?').get('9'.repeat(64)), undefined);
+});
+
+test('importSubArchive: refuses flairs the sub editor would not save', async (t) => {
+  const ok = { slug: 'news', label: 'news', color: '#3b82f6' };
+  const bad = [
+    'not json', {}, 7, [null], [{ ...ok, slug: 'Bad Slug' }], [{ ...ok, color: 'red;background:url(//x)' }],
+    [{ ...ok, label: 'x'.repeat(25) }], [{ ...ok, label: '   ' }], [ok, ok],
+    Array.from({ length: 7 }, (_, i) => ({ ...ok, slug: `f${i}` })),
+  ];
+  for (const flairs of bad) await assertRefused(t, (p) => { p.sub.flairs = flairs; }, /flair/);
+});
+
+test('importSubArchive: a post flair the sub does not define is dropped', async (t) => {
+  const dest = hostileFixture(t);
+  const parsed = await parsedFixture(t);
+  parsed.sub.flairs = [{ slug: 'news', label: 'news', color: '#3b82f6', extra: 'x' }];
+  parsed.sub.flairs_required = true;
+  parsed.posts.push({ ...parsed.posts[0], id: 'post02', flair_slug: 'stale' });
+  parsed.postBodies.set('post02', parsed.postBodies.get('post01'));
+  parsed.posts[0].flair_slug = 'news';
+  importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER });
+  const slug = (id) => dest.db.prepare('SELECT flair_slug FROM posts WHERE id = ?').get(id).flair_slug;
+  assert.equal(slug('post01'), 'news');
+  assert.equal(slug('post02'), null);
+  assert.equal(
+    dest.db.prepare("SELECT flairs FROM subs WHERE name = 'lobby'").get().flairs,
+    '[{"slug":"news","label":"news","color":"#3b82f6"}]',
+  );
+});
+
+test('importSubArchive: refuses a description or default sort no live path writes', async (t) => {
+  await assertRefused(t, (p) => { p.sub.description = 'x'.repeat(SUB_DESCRIPTION_MAX + 1); }, /sub description/);
+  await assertRefused(t, (p) => { p.sub.description = { a: 1 }; }, /sub description/);
+  await assertRefused(t, (p) => { p.sub.default_sort = 'top'; }, /default_sort/);
+});
+
+test('importSubArchive: refuses pseudonyms no instance could have stored', async (t) => {
+  const bad = /malformed pseudonym/;
+  for (const value of ['system', 'two words-here', '<b>-x', 'Clever-Tiger', 7, `${'a'.repeat(60)}-tiger`]) {
+    await assertRefused(t, (p) => { p.posts[0].pseudonym = value; }, bad);
+  }
+  await assertRefused(t, (p) => { p.comments[0].pseudonym = ''; }, bad);
+  await assertRefused(t, (p) => { p.modlog[0].mod_pseudonym = 'a b'; }, bad);
+  await assertRefused(t, (p) => { p.sub.owner_pseudonym = 'a b'; }, bad);
+});
+
+test('importSubArchive: refuses an identity handle that is not 64 hex', async (t) => {
+  await assertRefused(t, (p) => { p.posts[0].handle = '../x'; }, /malformed handle/);
+  await assertRefused(t, (p) => { p.sub.owner_handle = ''; }, /malformed handle/);
+});
+
+test('importSubArchive: refuses ids outside the path-safe set', async (t) => {
+  const bad = /id contains characters/;
+  for (const id of ['a/b', '"><x', 'x'.repeat(65), 7, null]) {
+    await assertRefused(t, (p) => { p.modlog[0].id = id; }, bad);
+    await assertRefused(t, (p) => { p.comments = [{ ...p.comments[0], id }]; p.modlog = []; }, bad);
+  }
+});
+
+test('importSubArchive: refuses modlog fields the table or renderer cannot take', async (t) => {
+  await assertRefused(t, (p) => { p.modlog[0].action = 'nuke'; }, /action is not supported/);
+  await assertRefused(t, (p) => { p.modlog[0].target_type = 'instance'; }, /target_type is not supported/);
+  const onSub = (targetId) => (p) => {
+    Object.assign(p.modlog[0], { action: 'export', target_type: 'sub', target_id: targetId });
+  };
+  await assertRefused(t, onSub(7), /target_id is not text/);
+  await assertRefused(t, onSub('x'.repeat(65)), /target_id exceeds/);
+  await assertRefused(t, (p) => { p.modlog[0].reason = { a: 1 }; }, /reason is not text/);
+  await assertRefused(t, (p) => { p.modlog = [null]; }, /malformed list/);
+});
+
+test('importSubArchive: an over-long modlog reason keeps the action and drops the text', async (t) => {
+  const dest = hostileFixture(t);
+  const parsed = await parsedFixture(t);
+  parsed.modlog[0].reason = 'x'.repeat(COMMENT_BODY_MAX + 1);
+  importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER });
+  const row = dest.db.prepare("SELECT action, reason FROM mod_actions WHERE id = 'mod01'").get();
+  assert.deepEqual({ ...row }, { action: 'collapse', reason: null });
+});
+
+test('importSubArchive: refuses bad manifest fields', async (t) => {
+  const i = (field, value) => (p) => { p.manifest.instance[field] = value; };
+  await assertRefused(t, (p) => { p.manifest.exported_at = '2999-01-01T00:00:00.000Z'; }, /exported_at/);
+  await assertRefused(t, (p) => { p.manifest.exported_at = '2026-99-99Tx'; }, /exported_at/);
+  await assertRefused(t, i('forum_name', 'x'.repeat(201)), /forum_name exceeds/);
+  await assertRefused(t, i('base_url', `https://x/${'y'.repeat(2048)}`), /base_url exceeds/);
+  await assertRefused(t, i('pubkey_fingerprint', 'unsigned'), /pubkey_fingerprint is malformed/);
+});
+
+test('importSubArchive: a base_url that is not http(s) never becomes the source link', async (t) => {
+  const dest = hostileFixture(t);
+  const parsed = await parsedFixture(t);
+  parsed.manifest.instance.base_url = 'javascript:alert(1)';
+  importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER });
+  assert.equal(dest.db.prepare("SELECT imported_from_url AS u FROM subs WHERE name = 'lobby'").get().u, null);
+});
+
+// A second sub from the same source sharing both authors.
+function asSecondSub(parsed) {
+  Object.assign(parsed.sub, { name: 'annex' });
+  Object.assign(parsed.posts[0], { id: 'post02' });
+  parsed.postBodies.set('post02', parsed.postBodies.get('post01'));
+  parsed.comments = [{ ...parsed.comments[0], id: 'comm03', post_id: 'post02' }];
+  parsed.modlog = [];
+  return parsed;
+}
+
+test('importSubArchive: unsigned imports mark authors and modlog rows as imported', async (t) => {
+  const dest = hostileFixture(t);
+  const run = (parsed) => importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER });
+  run(await parsedFixture(t, null));
+  assert.equal(run(asSecondSub(await parsedFixture(t, null))).counts.handles, 0);
+  const mark = (sql, key) => dest.db.prepare(sql).get(key).m;
+  assert.equal(mark('SELECT imported_from_fingerprint AS m FROM handles WHERE handle = ?', ALICE), 'unsigned');
+  assert.equal(mark('SELECT imported_from_fingerprint AS m FROM mod_actions WHERE id = ?', 'mod01'), 'unsigned');
+  // A signed source did not introduce these handles.
+  const signed = asSecondSub(await parsedFixture(t));
+  signed.sub.name = 'third';
+  signed.posts[0].id = 'post03';
+  signed.postBodies.set('post03', signed.postBodies.get('post02'));
+  signed.comments = [];
+  assert.throws(() => run(signed), /already exists on this instance/);
 });
 
 test('importSubArchive: a genuine export with system, community, ban and removal rows and at-cap text imports', async (t) => {
@@ -808,12 +1042,16 @@ test('importSubArchive: a genuine export with system, community, ban and removal
   const srcDir = mkdtempSync(join(tmpdir(), 'plato-importtest-src-'));
   t.after(() => { rmSync(srcDir, { recursive: true, force: true }); src.close(); });
   seedSourceFixture(src, srcDir, 'lobby');
+  setSubFlairs(src, 'lobby', {
+    flairs: [{ slug: 'news', label: 'x'.repeat(FLAIR_LABEL_MAX), color: '#3B82F6' }], flairsRequired: true,
+  });
+  setSubDescription(src, 'lobby', 'd'.repeat(SUB_DESCRIPTION_MAX));
   // At-cap content through the live write paths, with browser CRLF line breaks.
   const atCap = (max) => 'x\r\n'.repeat(20) + 'y'.repeat(max - 40);
   const title = 't'.repeat(TITLE_MAX);
-  const { draftId } = submitDraft(src, { title, body: atCap(BODY_MAX), subName: 'lobby' });
+  const { draftId } = submitDraft(src, { title, body: atCap(BODY_MAX), subName: 'lobby', flairSlug: 'news' });
   const { postId } = finalizeDraft(src, { draftId, handle: ALICE, postsDir: srcDir });
-  const { draftId: d2 } = submitDraft(src, { title: 'edited', body: 'b', subName: 'lobby' });
+  const { draftId: d2 } = submitDraft(src, { title: 'edited', body: 'b', subName: 'lobby', flairSlug: 'news' });
   const { postId: edited } = finalizeDraft(src, { draftId: d2, handle: ALICE, postsDir: srcDir });
   editPost(src, { postId: edited, handle: ALICE, body: atCap(BODY_MAX), postsDir: srcDir });
   const { commentId } = addComment(src, { postId, handle: BOB, body: atCap(COMMENT_BODY_MAX) });
@@ -835,6 +1073,32 @@ test('importSubArchive: a genuine export with system, community, ban and removal
   assert.equal(result.counts.posts, 3);
   assert.equal(result.counts.comments, 3);
   assert.equal(result.counts.modActions, 6);
+  assert.equal(
+    dest.db.prepare('SELECT flair_slug FROM posts WHERE id = ?').get(postId).flair_slug, 'news',
+  );
+
+  // The imported sub travels on: suffixed pseudonyms, [imported] rows, the
+  // native import row, and one row naming content no export carries.
+  const carol = '7'.repeat(64);
+  ensureHandle(dest.db, carol, 'alice-pseudo-2');
+  addComment(dest.db, { postId: edited, handle: carol, body: 'from the second instance' });
+  dest.db.prepare(
+    `INSERT INTO mod_actions (id, sub_name, mod_handle, action, target_type, target_id, created_at)
+     VALUES ('stray01', 'lobby', ?, 'collapse', 'post', 'gone', ?)`
+  ).run(IMPORTER, ts(50));
+  const again = parseAndVerifyArchive(buildSubArchiveBytes(dest.db, 'lobby', {
+    postsDir: dest.dir, branding: { forumName: 'second', baseUrl: 'https://second.example.com' },
+    platoVersion: '0.1.0', pubkeyFingerprint: `sha256:${'3'.repeat(64)}`,
+  }));
+  // A fresh instance: nothing from the second one is local to it.
+  const third = memDb();
+  const thirdDir = mkdtempSync(join(tmpdir(), 'plato-importtest-third-'));
+  t.after(() => { rmSync(thirdDir, { recursive: true, force: true }); third.close(); });
+  ensureHandle(third, '8'.repeat(64), 'third-pseudo');
+  const onward = importSubArchive(third, { parsed: again, postsDir: thirdDir, importerHandle: '8'.repeat(64) });
+  assert.equal(onward.counts.posts, 3);
+  assert.equal(onward.counts.comments, 4);
+  assert.equal(onward.counts.modActions, 7);
 });
 
 test('importSubArchive: a handle is reusable by the source that introduced it, and by no other', async (t) => {
@@ -842,16 +1106,54 @@ test('importSubArchive: a handle is reusable by the source that introduced it, a
   const dest = hostileFixture(t);
   const run = (parsed) => importSubArchive(dest.db, { parsed, postsDir: dest.dir, importerHandle: IMPORTER });
   run(await parsedFixture(t, fp));
-  // A second sub from the same source sharing both authors.
-  const second = (parsed) => {
-    Object.assign(parsed.sub, { name: 'annex' });
-    Object.assign(parsed.posts[0], { id: 'post02' });
-    parsed.postBodies.set('post02', parsed.postBodies.get('post01'));
-    parsed.comments = [{ ...parsed.comments[0], id: 'comm03', post_id: 'post02' }];
-    parsed.modlog = [];
-    return parsed;
-  };
-  const other = second(await parsedFixture(t, `sha256:${'2'.repeat(64)}`));
+  const other = asSecondSub(await parsedFixture(t, `sha256:${'2'.repeat(64)}`));
   assert.throws(() => run(other), /already exists on this instance/);
-  assert.equal(run(second(await parsedFixture(t, fp))).counts.handles, 0);
+  assert.equal(run(asSecondSub(await parsedFixture(t, fp))).counts.handles, 0);
+});
+
+// --- the worker ---
+
+// The fetch is stubbed in the child; the SSRF guard still runs, against a
+// public address literal.
+test('run-import-queue: a refused archive fails the job on the first attempt and writes nothing', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'plato-importtest-worker-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const { tar, postsDir, sourceDb } = await buildFixtureArchive('lobby', null);
+  t.after(() => { rmSync(postsDir, { recursive: true, force: true }); sourceDb.close(); });
+
+  const dbPath = join(dir, 'forum.db');
+  const db = openDb(dbPath);
+  applyAllMigrations(db);
+  ensureHandle(db, IMPORTER, 'importer-pseudo');
+  // The archive's post id is already taken here.
+  ensureHandle(db, VICTIM, 'victim-pseudo');
+  db.prepare('INSERT INTO subs (name, owner_handle, created_at) VALUES (?, ?, ?)').run('victim-sub', VICTIM, ts(0));
+  db.prepare('INSERT INTO posts (id, sub_name, handle, title, file_path, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run('post01', 'victim-sub', VICTIM, 'mine', 'posts/mine.md', ts(1));
+  const job = enqueueSubImport(db, { sourceUrl: 'https://93.184.216.34/a.tar.gz', requestedBy: IMPORTER });
+  writeFileSync(join(dir, 'a.tar.gz'), gzipSync(tar));
+
+  const stub = `import { readFileSync } from 'node:fs';
+    globalThis.fetch = async () => new Response(readFileSync(process.env.ARCHIVE_FILE));`;
+  const res = spawnSync(process.execPath, [
+    '--import', `data:text/javascript,${encodeURIComponent(stub)}`,
+    resolve(HERE, '../../bin/run-import-queue.js'),
+  ], {
+    env: {
+      ...process.env,
+      DB_PATH: dbPath, POSTS_DIR: join(dir, 'posts'), ARCHIVE_FILE: join(dir, 'a.tar.gz'),
+      PLATO_FLIGHTLOG_FILE: join(dir, 'errors.jsonl'),
+      IMPORT_OFFPEAK_DISABLE: '1', IMPORT_ALLOW_UNSIGNED: '1',
+    },
+    encoding: 'utf8',
+  });
+  assert.equal(res.status, 1, res.stdout + res.stderr);
+
+  const row = db.prepare('SELECT * FROM import_jobs WHERE id = ?').get(job.id);
+  assert.ok(row.failed_at, 'terminal on attempt 1');
+  assert.equal(row.retry_count, 1);
+  assert.match(row.error_message, /already exists on this instance/);
+  assert.equal(db.prepare("SELECT 1 FROM subs WHERE name = 'lobby'").get(), undefined);
+  assert.ok(!readdirSync(dir).includes('posts'), 'no post files');
+  db.close();
 });

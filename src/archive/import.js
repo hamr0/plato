@@ -13,6 +13,7 @@
 //   2. Verify per-file SHA-256 against the manifest (transit integrity).
 //   3. Validate the contents (validateArchiveContents): the archive is wholly
 //      attacker-controlled, so any violation refuses it before any write.
+//      Modlog rows pointing at a post/comment it doesn't carry are dropped.
 //   4. Resolve destination sub name (rename_to or scope.sub); refuse if taken.
 //   5. Insert handles for every (handle, pseudonym) pair the archive
 //      references — preserving archived pseudonyms verbatim, OR wrapping
@@ -21,26 +22,47 @@
 //      imported_from_fingerprint so they're permanently unclaimable.
 //   6. Insert the sub row with imported_from_url / imported_from_fingerprint
 //      / imported_at / imported_at_source set, owner_handle = importer.
-//   7. Insert posts with original IDs, timestamps, scores. Copy
-//      posts/<id>.md from the archive into postsDir.
-//   8. Insert comments with original IDs.
+//   7. Insert posts with original IDs and timestamps; scores start at 0.
+//   8. Insert comments with original IDs, likewise at score 0.
 //   9. Insert mod_actions with imported_from_fingerprint set so the
 //      modlog renderer can prepend "[imported]" to the action label.
+//  10. Last, copy posts/<id>.md from the archive into postsDir.
 //
 // Errors abort the whole import — the caller is responsible for wrapping
 // in a transaction. We don't BEGIN here so the worker can choose its
 // own boundaries.
 
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { writeFileSync, mkdirSync, unlinkSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { sha256Hex, validateManifest } from './manifest.js';
 import { readTar } from './extract.js';
-import { recordSubImport } from '../content/mod.js';
+import { recordSubImport, MOD_ACTIONS } from '../content/mod.js';
 import { TITLE_MAX, BODY_MAX, parseFrontmatter } from '../content/post.js';
 import { COMMENT_BODY_MAX } from '../content/comment.js';
 import { SYSTEM_HANDLE } from '../content/spamPatterns.js';
-import { AUTO_UNCOLLAPSE_POST_FLOOR, AUTO_UNCOLLAPSE_COMMENT_FLOOR } from '../content/sub.js';
+import {
+  AUTO_UNCOLLAPSE_POST_FLOOR, AUTO_UNCOLLAPSE_COMMENT_FLOOR, validateSubDescription,
+  validateSubName, assertActiveSubSlot,
+} from '../content/sub.js';
+import { parseFlairs, serializeFlairs } from '../content/flair.js';
 import { FLAG_THRESHOLD_FLOOR } from '../content/flag.js';
+
+// Path-safe: no separator or '.', but not pinned to the native hex format.
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const HANDLE_RE = /^[0-9a-f]{64}$/;
+// "<adjective>-<animal>", or the handle-prefix fallback, plus any collision
+// suffixes (they stack when an imported sub is exported and imported again).
+const PSEUDONYM_RE = /^(?:[a-z]+-[a-z]+|[0-9a-f]{8})(?:-\d+)*$/;
+const PSEUDONYM_MAX = 64;
+const FINGERPRINT_RE = /^sha256:[0-9a-f]{64}$/;
+// Stands in for a fingerprint so authors from an unsigned archive still read
+// as imported. FINGERPRINT_RE keeps a signed archive from claiming it.
+const UNSIGNED_SOURCE = 'unsigned';
+const FORUM_NAME_MAX = 200;
+const BASE_URL_MAX = 2048;
+// What the mod_actions CHECK constraints accept.
+const ARCHIVED_ACTIONS = new Set([...MOD_ACTIONS, 'auto_uncollapse_community', 'export', 'import']);
+const ARCHIVED_TARGET_TYPES = new Set(['post', 'comment', 'handle', 'sub']);
 
 // Clamp a per-sub spam-defense value from the manifest up to this
 // instance's floor. The source instance may have run with looser
@@ -48,7 +70,7 @@ import { FLAG_THRESHOLD_FLOOR } from '../content/flag.js';
 // destination always enforces its own. Non-integers and missing
 // values fall back to the floor outright.
 function clampToFloor(value, floor) {
-  if (!Number.isInteger(value)) return floor;
+  if (!Number.isSafeInteger(value)) return floor;
   return value < floor ? floor : value;
 }
 
@@ -130,12 +152,8 @@ export function parseAndVerifyArchive(tarBuf) {
     // post.id flows into an on-disk path (postFilePathFor) and a tar-entry
     // lookup. Restrict it to path-safe characters so a crafted id can never
     // contain a separator or '..' and shape a write outside posts/ — rather
-    // than relying on the tar reader's separate name check to catch it. Kept
-    // deliberately permissive on charset (forks may use non-hex ids); the
-    // point is to forbid '/', '.', and friends, not to pin a native format.
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(String(p.id))) {
-      throw new Error(`import: post id ${JSON.stringify(p.id)} contains characters not allowed in an id`);
-    }
+    // than relying on the tar reader's separate name check to catch it.
+    checkId(p.id, 'post');
     const body = entries.get(`posts/${p.id}.md`);
     if (!body) throw new Error(`import: posts/${p.id}.md is referenced in posts.json but missing from archive`);
     postBodies.set(p.id, body);
@@ -174,10 +192,8 @@ function checkTimestamp(value, now, label) {
   }
 }
 
-function checkScoreAndState(row, now, label) {
-  for (const k of ['score', 'score_at_collapse']) {
-    if (row[k] != null && !Number.isFinite(row[k])) refuse(`${label} ${k} is not a number`);
-  }
+// Scores aren't checked: the archive's are never read.
+function checkTimes(row, now, label) {
   checkTimestamp(row.created_at, now, `${label} created_at`);
   for (const k of ['edited_at', 'collapsed_at', 'removed_at']) {
     if (row[k] != null) checkTimestamp(row[k], now, `${label} ${k}`);
@@ -187,6 +203,24 @@ function checkScoreAndState(row, now, label) {
 function checkText(value, max, label) {
   if (typeof value !== 'string') refuse(`${label} is not text`);
   if (value.length > max) refuse(`${label} exceeds ${max} characters`);
+}
+
+function checkId(value, label) {
+  if (typeof value !== 'string' || !ID_RE.test(value)) {
+    refuse(`${label} id contains characters not allowed in an id`);
+  }
+}
+
+function checkPseudonym(value, handle) {
+  if (value == null || (handle === SYSTEM_HANDLE && value === 'system')) return;
+  if (typeof value !== 'string' || value.length > PSEUDONYM_MAX || !PSEUDONYM_RE.test(value)) {
+    refuse('archive has a malformed pseudonym');
+  }
+}
+
+// Run a live write-path validator, turning its error into a refusal.
+function accept(label, fn) {
+  try { return fn(); } catch (err) { return refuse(`${label}: ${err.message}`); }
 }
 
 // The post body as the live path counts it: frontmatter stripped exactly as
@@ -199,35 +233,64 @@ function archivedPostBody(buf) {
     .replace(/\n$/, '');
 }
 
+function checkManifest(manifest, now) {
+  const { forum_name: forumName, base_url: baseUrl, pubkey_fingerprint: fp } = manifest.instance;
+  checkTimestamp(Date.parse(manifest.exported_at), now, 'manifest exported_at');
+  checkText(forumName, FORUM_NAME_MAX, 'manifest forum_name');
+  checkText(baseUrl, BASE_URL_MAX, 'manifest base_url');
+  if (fp != null && !FINGERPRINT_RE.test(fp)) refuse('manifest pubkey_fingerprint is malformed');
+}
+
 // Everything in an archive is chosen by whoever built it, and a valid
 // signature only says which origin served it. A row may refer only to other
 // rows in the same archive, must not speak for a local identity, and must be
 // something the live write paths could have produced.
-function validateArchiveContents(db, parsed, sourceFp, now) {
-  const { sub, posts, comments, modlog, postBodies } = parsed;
+//
+// Returns what the insert should use where that differs from the archive:
+// { description, flairs, modlog }.
+function validateArchiveContents(db, parsed, sourceMark, now) {
+  const { manifest, sub, posts, comments, modlog, postBodies } = parsed;
+  checkManifest(manifest, now);
+  for (const rows of [posts, comments, modlog]) {
+    if (!Array.isArray(rows) || rows.some((r) => r === null || typeof r !== 'object')) {
+      refuse('archive has a malformed list');
+    }
+  }
+
   // handle → may it be SYSTEM_HANDLE (only as the acting mod of a modlog row)
   const handles = new Map();
   const useHandle = (h, systemOk = false) => {
     if (typeof h !== 'string' || h.length === 0) refuse('archive has a missing or malformed handle');
     handles.set(h, (handles.get(h) ?? true) && systemOk);
   };
+  const useAuthor = (h, pseudonym, systemOk = false) => {
+    useHandle(h, systemOk);
+    if (!HANDLE_RE.test(h)) refuse('archive has a missing or malformed handle');
+    checkPseudonym(pseudonym, h);
+  };
 
   if (sub.created_at != null) checkTimestamp(sub.created_at, now, 'sub created_at');
-  if (sub.owner_handle) useHandle(sub.owner_handle);
+  if (sub.owner_handle != null) useAuthor(sub.owner_handle, sub.owner_pseudonym);
+  // No live path writes any other sort.
+  if (sub.default_sort != null && sub.default_sort !== 'new') refuse('sub default_sort is not supported');
+  const description = accept('sub description', () => validateSubDescription(sub.description));
+  // Parse the serialized form too: it's what every page render will read.
+  const flairs = accept('sub flairs', () => parseFlairs(serializeFlairs(sub.flairs ?? [])));
 
   const postIds = new Set();
   for (const p of posts) {
     postIds.add(p.id);
-    useHandle(p.handle);
-    checkScoreAndState(p, now, 'post');
+    useAuthor(p.handle, p.pseudonym);
+    checkTimes(p, now, 'post');
     checkText(p.title, TITLE_MAX, 'post title');
     checkText(archivedPostBody(postBodies.get(p.id)), BODY_MAX, 'post body');
   }
 
   const commentPost = new Map(comments.map((c) => [c.id, c.post_id]));
   for (const c of comments) {
-    useHandle(c.handle);
-    checkScoreAndState(c, now, 'comment');
+    checkId(c.id, 'comment');
+    useAuthor(c.handle, c.pseudonym);
+    checkTimes(c, now, 'comment');
     checkText(typeof c.body === 'string' ? c.body.replace(/\r\n/g, '\n') : c.body, COMMENT_BODY_MAX, 'comment body');
     if (!postIds.has(c.post_id)) refuse('a comment belongs to a post that is not in the archive');
     if (c.parent_comment_id != null && commentPost.get(c.parent_comment_id) !== c.post_id) {
@@ -235,20 +298,53 @@ function validateArchiveContents(db, parsed, sourceFp, now) {
     }
   }
 
-  for (const a of modlog) {
+  // A genuine modlog can name content the export no longer carries. Such a row
+  // is dropped, never stored pointing at whatever holds that id here.
+  const kept = modlog.filter((a) => (
+    (a.target_type !== 'post' || postIds.has(a.target_id))
+    && (a.target_type !== 'comment' || commentPost.has(a.target_id))
+  )).map((a) => {
+    checkId(a.id, 'modlog');
     checkTimestamp(a.created_at, now, 'modlog created_at');
-    if (a.mod_handle) useHandle(a.mod_handle, true);
+    if (!ARCHIVED_ACTIONS.has(a.action)) refuse('modlog action is not supported');
+    if (!ARCHIVED_TARGET_TYPES.has(a.target_type)) refuse('modlog target_type is not supported');
+    checkText(a.target_id, 64, 'modlog target_id');
+    if (a.mod_handle != null) useAuthor(a.mod_handle, a.mod_pseudonym, true);
     if (a.target_type === 'handle') useHandle(a.target_id);
-  }
+    if (a.reason != null && typeof a.reason !== 'string') refuse('modlog reason is not text');
+    // The live mod routes don't cap reasons, so an over-long one can be
+    // genuine: keep the action, drop the text.
+    const tooLong = a.reason != null && a.reason.replace(/\r\n/g, '\n').length > COMMENT_BODY_MAX;
+    return tooLong ? { ...a, reason: null } : a;
+  });
 
   const local = db.prepare('SELECT imported_from_fingerprint AS fp FROM handles WHERE handle = ?');
   for (const [h, systemOk] of handles) {
     if (h === SYSTEM_HANDLE && systemOk) continue;
     const row = local.get(h);
     // Only a handle this same source introduced may be spoken for again.
-    if (row && (row.fp == null || row.fp !== sourceFp)) {
+    if (row && (row.fp == null || row.fp !== sourceMark)) {
       refuse(`archive uses handle ${h.slice(0, 8)}, which already exists on this instance`);
     }
+  }
+
+  for (const [table, rows] of [['posts', posts], ['comments', comments], ['mod_actions', kept]]) {
+    const ids = rows.map((r) => r.id);
+    if (new Set(ids).size !== ids.length) refuse(`archive repeats an id in ${table}`);
+    const taken = db.prepare(`SELECT 1 FROM ${table} WHERE id IN (SELECT value FROM json_each(?)) LIMIT 1`)
+      .get(JSON.stringify(ids));
+    if (taken) refuse(`an id in ${table} already exists on this instance`);
+  }
+
+  return { description, flairs, modlog: kept };
+}
+
+// The archive's base_url may be rendered as a link, so only http(s) is kept.
+function httpUrlOrNull(value) {
+  try {
+    return ['http:', 'https:'].includes(new URL(value).protocol) ? value : null;
+  } catch {
+    return null;
   }
 }
 
@@ -256,29 +352,31 @@ function validateArchiveContents(db, parsed, sourceFp, now) {
 //
 // Returns { subName, counts: {handles, posts, comments, modActions, disambiguated} }.
 // Throws on:
-//   - contents validateArchiveContents refuses (err.terminal),
-//   - destination sub name taken (and no rename_to provided),
-//   - PK collision on imported post/comment/mod_action ID,
+//   - contents validateArchiveContents refuses, including a post/comment/
+//     mod_action ID that already exists here (err.terminal),
+//   - a destination sub name (the archive's, or renameTo) that the create
+//     form would refuse or that is taken, or an importer already at the
+//     active-sub cap (err.terminal),
 //   - bracket-disambiguation exhaustion (extremely rare).
 //
 // `sourceUrl` is the URL the worker actually fetched (the chain-of-
 // custody record). Stored as subs.imported_from_url so the imported
 // banner can display where the bytes came from. Optional — falls back
-// to the manifest's instance.base_url when omitted, which may be empty
-// if the source operator hadn't set branding.baseUrl.
+// to the manifest's instance.base_url when that is an http(s) URL.
 export function importSubArchive(db, { parsed, postsDir, importerHandle, renameTo = null, sourceUrl = null, now = Date.now() }) {
-  const { manifest, sub, posts, comments, modlog, postBodies } = parsed;
+  const { manifest, sub, posts, comments, postBodies } = parsed;
   const sourceFp = manifest.instance.pubkey_fingerprint ?? null;
+  const sourceMark = sourceFp ?? UNSIGNED_SOURCE;
 
-  validateArchiveContents(db, parsed, sourceFp, now);
+  const { description, flairs, modlog } = validateArchiveContents(db, parsed, sourceMark, now);
 
   // 1. Resolve destination name.
   const destName = renameTo ?? sub.name;
-  if (!/^[a-z0-9-]{3,30}$/.test(destName)) {
-    throw new Error(`import: destination name "${destName}" doesn't match plato sub-name format`);
-  }
+  accept('destination sub name', () => validateSubName(destName));
+  // Subs are never deleted, so a retry can't free the name.
   const collide = db.prepare('SELECT 1 FROM subs WHERE name = ?').get(destName);
-  if (collide) throw new Error(`import: destination sub name "${destName}" is already in use on this instance`);
+  if (collide) refuse(`destination sub name "${destName}" is already in use on this instance`);
+  accept('active sub limit', () => assertActiveSubSlot(db, importerHandle));
 
   // 2. Insert handles for every author that appears in the archive.
   // Uses pseudonymForImport for collision handling. A handle that already
@@ -314,16 +412,13 @@ export function importSubArchive(db, { parsed, postsDir, importerHandle, renameT
     const archivedPs = archivedPseudonyms.get(h) ?? h.slice(0, 8);
     const { value: ps, disambiguated } = pseudonymForImport(db, archivedPs);
     if (disambiguated) disambiguatedCount++;
-    handleInsert.run(h, ps, now, sourceFp);
+    handleInsert.run(h, ps, now, sourceMark);
     insertedHandles++;
   }
 
   // 3. Insert sub row. Owner is the importing user. Imported metadata is
   // recorded so /sub/<name> can render the imported badge.
   const sourceExportedAtMs = Date.parse(manifest.exported_at);
-  if (!Number.isFinite(sourceExportedAtMs)) {
-    throw new Error(`import: manifest.exported_at is not a valid timestamp (${manifest.exported_at})`);
-  }
   // Spam-defense floors are this instance's responsibility — clamp
   // every per-sub value the manifest carries up to local floors before
   // the row lands. A source instance running an older plato (or a fork
@@ -342,18 +437,18 @@ export function importSubArchive(db, { parsed, postsDir, importerHandle, renameT
      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     destName,
-    sub.description ?? '',
+    description,
     importerHandle,
-    sub.default_sort ?? 'new',
+    'new',
     sub.created_at ?? now,
     sub.sensitive ? 1 : 0,
-    JSON.stringify(sub.flairs ?? []),
-    sub.flairs_required ? 1 : 0,
+    JSON.stringify(flairs),
+    sub.flairs_required && flairs.length > 0 ? 1 : 0,
     flagThreshold,
     autoUncollapsePost,
     autoUncollapseComment,
     null, // not disabled — the importer is now the active mod
-    sourceUrl ?? manifest.instance.base_url ?? null,
+    sourceUrl ?? httpUrlOrNull(manifest.instance.base_url),
     sourceFp,
     now,
     sourceExportedAtMs,
@@ -370,8 +465,10 @@ export function importSubArchive(db, { parsed, postsDir, importerHandle, renameT
     `INSERT OR IGNORE INTO subscriptions (user_handle, sub_name, created_at) VALUES (?, ?, ?)`
   ).run(importerHandle, destName, now);
 
-  // 4. Posts. Preserve IDs, scores, all flags. Files written to disk.
-  mkdirSync(postsDir, { recursive: true });
+  // 4. Posts. Preserve IDs and flags. Votes don't travel, so every score is 0,
+  // and a collapsed row's baseline for auto-uncollapse is 0 with it.
+  const flairSlugs = new Set(flairs.map((f) => f.slug));
+  const files = [];
   const postInsert = db.prepare(
     `INSERT INTO posts (
        id, sub_name, handle, title, file_path, created_at,
@@ -384,12 +481,13 @@ export function importSubArchive(db, { parsed, postsDir, importerHandle, renameT
     const bodyBuf = postBodies.get(p.id);
     postInsert.run(
       p.id, destName, p.handle, p.title, filePath, p.created_at,
-      p.score ?? 0, p.edited_at ?? null, p.flair_slug ?? null,
+      0, p.edited_at ?? null,
+      // A source can carry a slug its flair list no longer has.
+      flairSlugs.has(p.flair_slug) ? p.flair_slug : null,
       p.sensitive ? 1 : 0,
-      p.collapsed_at ?? null, p.removed_at ?? null, p.score_at_collapse ?? null,
+      p.collapsed_at ?? null, p.removed_at ?? null, p.collapsed_at != null ? 0 : null,
     );
-    // Only after the insert: a colliding id throws there, before it can overwrite a local post's file.
-    writeFileSync(resolve(postsDir, filePath.replace(/^posts\//, '')), bodyBuf);
+    files.push([resolve(postsDir, filePath.replace(/^posts\//, '')), bodyBuf]);
   }
 
   // 5. Comments. Threaded; SQLite handles parent_comment_id self-FK
@@ -408,8 +506,8 @@ export function importSubArchive(db, { parsed, postsDir, importerHandle, renameT
   for (const c of sortedComments) {
     commentInsert.run(
       c.id, c.post_id, c.parent_comment_id ?? null, c.handle, c.body, c.created_at,
-      c.score ?? 0, c.edited_at ?? null,
-      c.collapsed_at ?? null, c.removed_at ?? null, c.score_at_collapse ?? null,
+      0, c.edited_at ?? null,
+      c.collapsed_at ?? null, c.removed_at ?? null, c.collapsed_at != null ? 0 : null,
     );
   }
 
@@ -425,7 +523,7 @@ export function importSubArchive(db, { parsed, postsDir, importerHandle, renameT
     modActionInsert.run(
       a.id, destName, a.mod_handle ?? null, a.action,
       a.target_type, a.target_id, a.reason ?? null, a.created_at,
-      sourceFp,
+      sourceMark,
     );
   }
 
@@ -435,6 +533,22 @@ export function importSubArchive(db, { parsed, postsDir, importerHandle, renameT
   // because this row was authored on this instance, not in the
   // incoming archive.
   recordSubImport(db, { subName: destName, importedBy: importerHandle, now });
+
+  // Files go last: a rollback undoes the rows, but not what's on disk.
+  mkdirSync(postsDir, { recursive: true });
+  const written = [];
+  try {
+    for (const [path, buf] of files) {
+      // Listed before the write: one that fails midway leaves a partial file.
+      written.push(path);
+      writeFileSync(path, buf);
+    }
+  } catch (err) {
+    for (const path of written) {
+      try { unlinkSync(path); } catch { /* the write's error is the one to report */ }
+    }
+    throw err;
+  }
 
   return {
     subName: destName,

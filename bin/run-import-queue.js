@@ -195,9 +195,9 @@ try {
     snippet:
       `imported //${result.subName} from ${parsed.manifest.instance.forum_name || 'an external instance'} · ` +
       `${result.counts.posts} posts, ${result.counts.comments} comments` +
-      (result.counts.bracketed > 0 ? ` · ${result.counts.bracketed} pseudonyms bracketed` : ''),
+      (result.counts.disambiguated > 0 ? ` · ${result.counts.disambiguated} pseudonyms given a numeric suffix` : ''),
   });
-  console.log(`[import-queue] done job=${job.id} sub=//${result.subName} posts=${result.counts.posts} comments=${result.counts.comments} bracketed=${result.counts.bracketed}`);
+  console.log(`[import-queue] done job=${job.id} sub=//${result.subName} posts=${result.counts.posts} comments=${result.counts.comments} disambiguated=${result.counts.disambiguated}`);
 } catch (err) {
   const result = failImport(db, job.id, { errorMessage: err.message, terminal: err.terminal === true });
   if (result === 'failed') {

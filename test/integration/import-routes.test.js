@@ -192,6 +192,20 @@ test('POST /sub/import: bad rename name → 400', async (t) => {
   assert.equal(res.status, 400);
 });
 
+test('POST /sub/import: a rename the create form would refuse → 400, nothing queued', async (t) => {
+  const ctx = await spinUp(); t.after(() => teardown(ctx));
+  const jar = await loginAs(ctx, 'u@x.test');
+  for (const renameTo of ['admin', 'system', '-bad-', 'bad-']) {
+    const res = await jfetch(jar, ctx.baseUrl + '/sub/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ sourceUrl: 'https://other.example/export/x.tar.gz', renameTo }),
+    });
+    assert.equal(res.status, 400, renameTo);
+    assert.equal(ctx.db.prepare('SELECT count(*) AS n FROM import_jobs').get().n, 0, renameTo);
+  }
+});
+
 test('POST /sub/import: valid → 302 to /memlog?import=queued + row enqueued', async (t) => {
   const ctx = await spinUp(); t.after(() => teardown(ctx));
   const jar = await loginAs(ctx, 'alice@plato.test');

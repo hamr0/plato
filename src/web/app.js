@@ -1949,7 +1949,7 @@ function importedBanner({ sub, db }) {
     ? html` · imported by <strong>${importer}</strong>`
     : html``;
   const dateLine = importedAt ? html` on <strong>${importedAt}</strong>` : html``;
-  return html`<div class="imported-banner">[imported] from <a href="${sub.imported_from_url}">${sourceHost}</a>${dateLine}${importerLine}. posts, comments, votes, and modlog are preserved verbatim from the source archive.</div>`;
+  return html`<div class="imported-banner">[imported] from <a href="${sub.imported_from_url}">${sourceHost}</a>${dateLine}${importerLine}. posts, comments, and modlog come from the source archive; scores start at zero.</div>`;
 }
 
 // Compact `[i]` chip for sub-scoped pages other than the index (post
@@ -3176,18 +3176,23 @@ async function handleCommentEdit(req, res, { db, auth, spamPatterns, urlhausHost
   }
   // Same post-write auto-collapse gates as handleAddComment: without them,
   // "post clean, edit spam in" skips the pattern file and URLhaus.
-  const { sub_name: subOfComment, body: stored } = db.prepare(
-    'SELECT p.sub_name, c.body FROM comments c JOIN posts p ON p.id = c.post_id WHERE c.id = ?',
-  ).get(commentId);
+  const { body: stored } = db.prepare('SELECT body FROM comments WHERE id = ?').get(commentId);
   const matched = matchSpamPatterns(stored, spamPatterns);
   if (matched.length > 0) {
-    applySpamMatches(db, { targetType: 'comment', targetId: commentId, subName: subOfComment, matched });
+    applySpamMatches(db, { targetType: 'comment', targetId: commentId, subName, matched });
   }
   const matchedHosts = matchUrlhaus(stored, urlhausHosts);
   if (matchedHosts.length > 0) {
-    applyUrlhausMatches(db, { targetType: 'comment', targetId: commentId, subName: subOfComment, matchedHosts });
+    applyUrlhausMatches(db, { targetType: 'comment', targetId: commentId, subName, matchedHosts });
   }
   redirect(res, `/sub/${subName}/post/${postId}#comment-${commentId}`);
+}
+
+// The post is in this sub and, when a comment is named, it is on this post.
+function urlTargetExists(db, subName, postId, commentId) {
+  if (!contentTargetInSub(db, { targetType: 'post', targetId: postId, subName })) return false;
+  return commentId == null
+    || !!db.prepare('SELECT 1 FROM comments WHERE id = ? AND post_id = ?').get(commentId, postId);
 }
 
 function wantsJson(req) {
@@ -3970,11 +3975,12 @@ async function handleSubImportRequest(req, res, { db, auth }) {
       title: 'invalid url', message: 'only http(s) URLs are supported.',
     }));
   }
-  if (renameTo && !/^[a-z0-9](?:[a-z0-9-]{1,28}[a-z0-9])?$/.test(renameTo)) {
-    return send(res, 400, errorPage(req, { db, auth }, {
-      title: 'bad rename',
-      message: `"${renameTo}" doesn't match plato sub-name format (lowercase, 3–30, hyphens ok, no leading/trailing hyphen).`,
-    }));
+  if (renameTo) {
+    try {
+      validateSubName(renameTo);
+    } catch (err) {
+      return send(res, 400, errorPage(req, { db, auth }, { title: 'bad rename', message: err.message }));
+    }
   }
   // One import at a time per account. Each accepted job drives a server-side
   // outbound fetch at worker time, and the (source_url, requester) dedupe is
@@ -5950,6 +5956,17 @@ export function createApp({ db, auth, disposableDomains, postsDir, exportsDir = 
       if (path === '/sub/import' && method === 'POST') return handleSubImportRequest(req, res, { db, auth });
 
       let m;
+      // Every POST under /sub/<sub>/post/<id>/ is refused before any write
+      // unless the URL's parts belong together: the sub name picks the owner
+      // carve-out and the modlog a spam collapse lands in.
+      if (method === 'POST') {
+        m = path.match(SUB_POST_COMMENT_EDIT_PATH_RE) ?? path.match(SUB_POST_EDIT_PATH_RE)
+          ?? path.match(SUB_POST_COMMENT_PATH_RE);
+        if (m && !urlTargetExists(db, m[1], m[2], m[3])) {
+          if (wantsJson(req)) return sendJson(res, 404, { error: 'not found' });
+          return send(res, 404, quickPage(req, { db, auth }, 'not found', html`<p class="muted">post not found in this sub.</p>`));
+        }
+      }
       if ((m = path.match(SUB_POST_COMMENT_EDIT_PATH_RE)) && method === 'GET') {
         return renderCommentEditPage(req, res, { db, auth }, m[1], m[2], m[3]);
       }

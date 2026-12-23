@@ -802,7 +802,7 @@ test('comment edit path: URLhaus host edited in collapses the comment + pending 
   assert.match(st.flags[0].note, /^blocked-url: malware\.example/);
 });
 
-test('comment edit path: a URL postId that is not the comment\'s post neither 500s nor misattributes the modlog', async (t) => {
+test('comment edit path: a URL postId that is not the comment\'s post is a 404 with no write', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'plato-spam-cedit-wrongpost-'));
   const patternsFile = join(dir, 'patterns.txt');
   writeFileSync(patternsFile, 'guaranteed returns\n', 'utf8');
@@ -819,11 +819,49 @@ test('comment edit path: a URL postId that is not the comment\'s post neither 50
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ body: 'now with GUARANTEED RETURNS' }),
   });
-  assert.equal(res.status, 302);
-  assert.ok(commentState(ctx.db, commentId).collapsed_at != null, 'collapsed');
-  const rows = ctx.db.prepare(`SELECT sub_name FROM mod_actions WHERE target_id = ?`).all(commentId);
-  assert.ok(rows.length >= 1);
-  for (const r of rows) assert.equal(r.sub_name, 'lobby');
+  assert.equal(res.status, 404);
+  assert.equal(ctx.db.prepare('SELECT body FROM comments WHERE id = ?').get(commentId).body, 'clean comment');
+  assert.equal(commentState(ctx.db, commentId).collapsed_at, null);
+  assert.equal(ctx.db.prepare('SELECT count(*) AS n FROM mod_actions WHERE target_id = ?').get(commentId).n, 0);
+});
+
+test('POST under /sub/<sub>/post/<id>/: a URL whose sub, post or comment do not match is a 404 with no write', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'plato-spam-wrongsub-'));
+  const patternsFile = join(dir, 'patterns.txt');
+  writeFileSync(patternsFile, 'guaranteed returns\n', 'utf8');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ctx = await spinUp({ spamPatternsFile: patternsFile });
+  t.after(() => teardown(ctx));
+  const { jar, ownerHandle } = await bootstrapMod(ctx);
+  const postId = await seedCleanPost(ctx, jar);
+  const commentId = await seedCleanComment(ctx, jar, postId);
+  const { db, baseUrl } = ctx;
+  db.prepare('INSERT INTO subs (name, owner_handle, created_at) VALUES (?, ?, ?)').run('other', ownerHandle, Date.now());
+  const state = () => ['posts', 'comments', 'mod_actions', 'flags', 'notifications']
+    .map((table) => db.prepare(`SELECT * FROM ${table}`).all());
+  const post = (path, accept) => jfetch(jar, `${baseUrl}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', ...(accept ? { Accept: accept } : {}) },
+    body: new URLSearchParams({ title: 'guaranteed returns', body: 'now with GUARANTEED RETURNS' }),
+  });
+  const before = state();
+  const missing = '0123456789abcdef';
+  for (const path of [
+    `/sub/other/post/${postId}/comment`,
+    `/sub/nosuch/post/${postId}/comment`,
+    `/sub/lobby/post/${missing}/comment`,
+    `/sub/other/post/${postId}/edit`,
+    `/sub/lobby/post/${missing}/edit`,
+    `/sub/other/post/${postId}/comment/${commentId}/edit`,
+    `/sub/lobby/post/${postId}/comment/${missing}/edit`,
+  ]) {
+    assert.equal((await post(path)).status, 404, path);
+    assert.deepEqual(state(), before, path);
+  }
+  const res = await post(`/sub/other/post/${postId}/comment`, 'application/json');
+  assert.equal(res.status, 404);
+  assert.deepEqual(await res.json(), { error: 'not found' });
+  assert.deepEqual(state(), before);
 });
 
 test('comment edit path: a clean edit stays uncollapsed and unflagged', async (t) => {

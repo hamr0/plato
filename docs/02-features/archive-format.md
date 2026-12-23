@@ -182,7 +182,7 @@ The public mod-actions log, scoped to the archive's content.
 ]
 ```
 
-**Canonical actions:** `collapse`, `uncollapse`, `remove`, `unremove`, `ban`, `unban`, `promote_mod`, `demote_mod`, `transfer_owner`. Importers must accept new action values without erroring (forward-compatibility).
+**Canonical actions:** `collapse`, `uncollapse`, `remove`, `unremove`, `ban`, `unban`, `promote_mod`, `demote_mod`, `transfer_owner`. Importers should treat this list as open-ended; plato's importer accepts the values its `mod_actions` table accepts (also `auto_uncollapse_community`, `auto_disable_inactivity`, `manual_reactivate`, `export`, `import`) and refuses an archive carrying any other.
 
 ### `votes.json`
 
@@ -366,7 +366,8 @@ destination's secret differs from the source's.
 
 - **Handles** are inserted on the destination as synthetic rows with
   `imported_from_fingerprint = manifest.instance.pubkey_fingerprint`
-  (or `null` for unsigned archives). These handles have no email
+  (the literal `unsigned` for unsigned archives, so their authors still
+  read as imported). These handles have no email
   derivation path on the destination — nobody can ever log in as them.
 - **Pseudonyms** are preserved verbatim. On collision with an existing
   native pseudonym, a numeric suffix is appended at storage time so
@@ -403,14 +404,14 @@ destination's secret differs from the source's.
 
 ### Posts, comments, votes
 
-- Posts insert with original 16-hex IDs, timestamps, scores, flair,
+- Posts insert with original 16-hex IDs, timestamps, flair,
   sensitive flag, and soft/hard mod state. Markdown bodies copied from
   the archive into the destination's `posts/` tree.
 - Comments insert with original IDs and `parent_comment_id` threading.
-- Votes are NOT individually reconstructed (per-voter tallies are not
-  in the archive — privacy lock from §votes.json above). The archive's
-  `posts.score` / `comments.score` totals are the historical baseline;
-  new votes on the destination add to those totals.
+- Votes are NOT reconstructed (per-voter rows are not in the archive —
+  privacy lock from §votes.json above). Scores do not travel either:
+  every imported post and comment starts at 0, and a collapsed one's
+  auto-uncollapse baseline is 0.
 
 ### Idempotence
 
@@ -422,12 +423,36 @@ imported as <name>" without creating duplicates.
 ### Refusal cases
 
 - `manifest.kind === 'user'` — refuse outright.
-- Destination sub name already exists (and no `renameTo` provided).
-- PK collision on imported post or comment ID (astronomical odds).
 - Per-file SHA-256 mismatch against the manifest.
 - Network failures, oversized archives (default cap 500MB), non-200
   responses, non-tarball content-types — all retry up to 3 attempts,
   then SLA-sweep at 3 days.
+
+The contents are refused as a whole, on the first attempt and before
+any write, when:
+
+- the destination sub name (the archive's, or `renameTo` when given) is
+  one the create form would refuse (format or reserved) or is already in
+  use — a source name that can't be used here imports under a `renameTo`;
+- the importer already runs the maximum of 5 active subs (disabled subs
+  don't count);
+- a post, comment or mod-action ID is repeated, is already in use on the
+  destination, or has characters outside `A-Z a-z 0-9 _ -` (max 64);
+- a comment or its parent is not in the archive (or not on that post);
+- a handle is not 64 hex, or already exists on the destination and was
+  not introduced by the same source;
+- a title, body, comment or sub description exceeds the live length cap;
+- flairs, a pseudonym, `default_sort`, a modlog `action` / `target_type`
+  / `target_id`, or a timestamp (including `exported_at`, none may be in
+  the future) is not something plato writes;
+- manifest `forum_name` (max 200), `base_url` (max 2048) or
+  `pubkey_fingerprint` is malformed.
+
+Some things are dropped instead of refused: modlog rows naming a post or
+comment the archive doesn't carry, a post's `flair_slug` that the sub's
+flair list doesn't define, a modlog `reason` over 10,000 characters (the
+action is kept), and a `base_url` that isn't `http(s)` (never used as a
+link).
 
 ## OpenTimestamps anchor (M7/B6, operator-opt-in)
 
