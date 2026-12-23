@@ -372,15 +372,16 @@ destination's secret differs from the source's.
 - **Pseudonyms** are preserved verbatim. On collision with an existing
   native pseudonym, a numeric suffix is appended at storage time so
   the destination's UNIQUE constraint holds (`clever-tiger` →
-  `clever-tiger-2` → `clever-tiger-3` …). The DB pseudonym is
-  unbracketed in either case.
-- **Rendering**: every handle with non-null `imported_from_fingerprint`
-  renders bracketed in the destination UI (`alice-tiger` →
-  `[alice-tiger]`, disambiguated case → `[alice-tiger-2]`). The
-  bracket is render-time only — applied by `pseudonymsByHandle` —
-  so live readers always see "this user is from another instance"
-  without polluting the canonical pseudonym. M7 followup lock; see
-  PRD §Cross-instance imports → Identity model.
+  `clever-tiger-2` → `clever-tiger-3` …).
+- **Rendering**: an author whose handle has a non-null
+  `imported_from_fingerprint` is shown by `pseudonymsByHandle` /
+  `authorView` as a `<span class="imported-author">` (dim + italic)
+  with `aria-label="imported author <name>"`; there are no brackets or
+  other added characters. A trailing `-N` is stripped from the displayed
+  name (`clever-tiger-2` reads as `clever-tiger`), including one the
+  source instance had already stored; the database keeps it. Plain-text
+  contexts get the same stripped name without the styling. M7 followup
+  lock; see PRD §Cross-instance imports → Identity model.
 
 ### Sub on import
 

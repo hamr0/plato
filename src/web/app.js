@@ -7,7 +7,7 @@ import { applyStaticRoute } from './static.js';
 import { readBody, parseForm, send, redirect } from './request.js';
 import { determineSourceIp } from '../auth/index.js';
 import { makeCdnTripwire } from '../cdnTripwire.js';
-import { pseudonymFor } from '../identity/pseudonym.js';
+import { pseudonymFor, HANDLE_RE } from '../identity/pseudonym.js';
 import { avatarSvg } from '../identity/avatar.js';
 import {
   submitDraft,
@@ -90,9 +90,6 @@ import {
 import { canExportSub, subExportEligibility } from '../archive/gate.js';
 import { getOrCreateInstanceKeypair } from '../archive/signing.js';
 import { enqueueSubImport, countActiveImportsForRequester } from '../archive/import-queue.js';
-
-// Handles are HMAC-SHA256 hex (64 chars) plus the SYSTEM sentinel ('0' x64).
-const HANDLE_RE = /^[0-9a-f]{64}$/;
 
 // Canonical page chrome. Every user-facing page goes through `page()`;
 // the title parameter doubles as the document title and the wordmark

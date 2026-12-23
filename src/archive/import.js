@@ -16,10 +16,10 @@
 //      Modlog rows pointing at a post/comment it doesn't carry are dropped.
 //   4. Resolve destination sub name (rename_to or scope.sub); refuse if taken.
 //   5. Insert handles for every (handle, pseudonym) pair the archive
-//      references — preserving archived pseudonyms verbatim, OR wrapping
-//      the lexical part in brackets on collision (donkey-tiger →
-//      [donkey]-tiger). Imported handles are marked with
-//      imported_from_fingerprint so they're permanently unclaimable.
+//      references — preserving archived pseudonyms verbatim, OR appending
+//      a numeric suffix on collision (donkey-tiger → donkey-tiger-2).
+//      Imported handles are marked with imported_from_fingerprint so
+//      they're permanently unclaimable.
 //   6. Insert the sub row with imported_from_url / imported_from_fingerprint
 //      / imported_at / imported_at_source set, owner_handle = importer.
 //   7. Insert posts with original IDs and timestamps; scores start at 0.
@@ -40,6 +40,7 @@ import { recordSubImport, MOD_ACTIONS } from '../content/mod.js';
 import { TITLE_MAX, BODY_MAX, parseFrontmatter } from '../content/post.js';
 import { COMMENT_BODY_MAX } from '../content/comment.js';
 import { SYSTEM_HANDLE } from '../content/spamPatterns.js';
+import { HANDLE_RE } from '../identity/pseudonym.js';
 import {
   AUTO_UNCOLLAPSE_POST_FLOOR, AUTO_UNCOLLAPSE_COMMENT_FLOOR, validateSubDescription,
   validateSubName, assertActiveSubSlot,
@@ -49,7 +50,6 @@ import { FLAG_THRESHOLD_FLOOR } from '../content/flag.js';
 
 // Path-safe: no separator or '.', but not pinned to the native hex format.
 const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
-const HANDLE_RE = /^[0-9a-f]{64}$/;
 // "<adjective>-<animal>", or the handle-prefix fallback, plus any collision
 // suffixes (they stack when an imported sub is exported and imported again).
 const PSEUDONYM_RE = /^(?:[a-z]+-[a-z]+|[0-9a-f]{8})(?:-\d+)*$/;
@@ -357,7 +357,7 @@ function httpUrlOrNull(value) {
 //   - a destination sub name (the archive's, or renameTo) that the create
 //     form would refuse or that is taken, or an importer already at the
 //     active-sub cap (err.terminal),
-//   - bracket-disambiguation exhaustion (extremely rare).
+//   - pseudonym suffix exhaustion (extremely rare).
 //
 // `sourceUrl` is the URL the worker actually fetched (the chain-of-
 // custody record). Stored as subs.imported_from_url so the imported
