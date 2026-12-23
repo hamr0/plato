@@ -81,8 +81,6 @@ export function loadUrlhausCache(filePath) {
   return hosts;
 }
 
-// Pull every absolute URL out of `text` and return the array of host
-// strings whose hosts are in the blocklist. Empty array means clean.
 const URL_RE = /https?:\/\/[^\s)\]]+/gi;
 
 // Same shape as applySpamMatches: collapse, dedup-flag, and (when we
@@ -108,6 +106,10 @@ export function applyUrlhausMatches(db, { targetType, targetId, subName, matched
   return { hidden: true, matchedHosts };
 }
 
+// Pull every absolute URL out of `text` and return the blocklisted ones, deduped:
+// the bare hostname for an ordinary host, the matched URL (trailing prose
+// punctuation stripped) for a SHARED_HOSTS one. Empty array means clean.
+// applyUrlhausMatches takes this array as `matchedHosts`.
 export function matchUrlhaus(text, hostSet) {
   if (!text || !hostSet || hostSet.size === 0) return [];
   const urls = text.match(URL_RE) ?? [];

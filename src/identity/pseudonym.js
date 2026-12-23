@@ -3,6 +3,9 @@ import { uniqueNamesGenerator, adjectives, animals } from 'unique-names-generato
 
 const MAX_COLLISION_RETRIES = 20;
 
+// Handles are HMAC-SHA256 hex (64 chars); the SYSTEM sentinel ('0' x64) matches too.
+export const HANDLE_RE = /^[0-9a-f]{64}$/;
+
 // Attempt 0 is deterministic from handle (so the first generation for a given
 // handle is reproducible — useful for tests and for "what would my pseudonym
 // be" curiosity). Retries use crypto-random seeds because the deterministic

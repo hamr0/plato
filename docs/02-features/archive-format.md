@@ -173,8 +173,8 @@ The public mod-actions log, scoped to the archive's content.
     "mod_handle": "<64-hex>",                // handle of the moderator who acted
     "mod_pseudonym": "mod-name",
     "action": "remove",                      // see canonical list below
-    "target_type": "post",                   // "post" | "comment" | "handle"
-    "target_id": "<16-hex or 64-hex handle>",
+    "target_type": "post",                   // "post" | "comment" | "handle" | "sub"
+    "target_id": "<16-hex, 64-hex handle, or sub name>",
     "reason": "off-topic" | null,
     "created_at": 1762345678901
   }
@@ -182,7 +182,7 @@ The public mod-actions log, scoped to the archive's content.
 ]
 ```
 
-**Canonical actions:** `collapse`, `uncollapse`, `remove`, `unremove`, `ban`, `unban`, `promote_mod`, `demote_mod`, `transfer_owner`. Importers must accept new action values without erroring (forward-compatibility).
+**Canonical actions:** `collapse`, `uncollapse`, `remove`, `unremove`, `ban`, `unban`, `promote_mod`, `demote_mod`, `transfer_owner`. Importers should treat this list as open-ended; plato's importer accepts the values its `mod_actions` table accepts (also `auto_uncollapse_community`, `auto_disable_inactivity`, `manual_reactivate`, `export`, `import`) and refuses an archive carrying any other. Each takes one kind of target: `collapse`, `uncollapse`, `remove`, `unremove` and `auto_uncollapse_community` a `post` or `comment`; `ban`, `unban`, `promote_mod`, `demote_mod` and `transfer_owner` a `handle`; the other four a `sub`.
 
 ### `votes.json`
 
@@ -366,20 +366,22 @@ destination's secret differs from the source's.
 
 - **Handles** are inserted on the destination as synthetic rows with
   `imported_from_fingerprint = manifest.instance.pubkey_fingerprint`
-  (or `null` for unsigned archives). These handles have no email
+  (the literal `unsigned` for unsigned archives, so their authors still
+  read as imported). These handles have no email
   derivation path on the destination — nobody can ever log in as them.
 - **Pseudonyms** are preserved verbatim. On collision with an existing
   native pseudonym, a numeric suffix is appended at storage time so
   the destination's UNIQUE constraint holds (`clever-tiger` →
-  `clever-tiger-2` → `clever-tiger-3` …). The DB pseudonym is
-  unbracketed in either case.
-- **Rendering**: every handle with non-null `imported_from_fingerprint`
-  renders bracketed in the destination UI (`alice-tiger` →
-  `[alice-tiger]`, disambiguated case → `[alice-tiger-2]`). The
-  bracket is render-time only — applied by `pseudonymsByHandle` —
-  so live readers always see "this user is from another instance"
-  without polluting the canonical pseudonym. M7 followup lock; see
-  PRD §Cross-instance imports → Identity model.
+  `clever-tiger-2` → `clever-tiger-3` …).
+- **Rendering**: an author whose handle has a non-null
+  `imported_from_fingerprint` is shown by `pseudonymsByHandle` /
+  `authorView` as a `<span class="imported-author">` (dim + italic)
+  with `aria-label="imported author <name>"`; there are no brackets or
+  other added characters. A trailing `-N` is stripped from the displayed
+  name (`clever-tiger-2` reads as `clever-tiger`), including one the
+  source instance had already stored; the database keeps it. Plain-text
+  contexts get the same stripped name without the styling. M7 followup
+  lock; see PRD §Cross-instance imports → Identity model.
 
 ### Sub on import
 
@@ -403,14 +405,16 @@ destination's secret differs from the source's.
 
 ### Posts, comments, votes
 
-- Posts insert with original 16-hex IDs, timestamps, scores, flair,
-  sensitive flag, and soft/hard mod state. Markdown bodies copied from
-  the archive into the destination's `posts/` tree.
+- Posts insert with original 16-hex IDs, timestamps, flair,
+  sensitive flag, and soft/hard mod state. Each `.md` file in the
+  destination's `posts/` tree is rebuilt from the post's title, author
+  handle, destination sub, creation time and Markdown body (CRLF becomes
+  LF); other header lines in the archived file are not kept.
 - Comments insert with original IDs and `parent_comment_id` threading.
-- Votes are NOT individually reconstructed (per-voter tallies are not
-  in the archive — privacy lock from §votes.json above). The archive's
-  `posts.score` / `comments.score` totals are the historical baseline;
-  new votes on the destination add to those totals.
+- Votes are NOT reconstructed (per-voter rows are not in the archive —
+  privacy lock from §votes.json above). Scores do not travel either:
+  every imported post and comment starts at 0, and a collapsed one's
+  auto-uncollapse baseline is 0.
 
 ### Idempotence
 
@@ -421,13 +425,86 @@ imported as <name>" without creating duplicates.
 
 ### Refusal cases
 
-- `manifest.kind === 'user'` — refuse outright.
-- Destination sub name already exists (and no `renameTo` provided).
-- PK collision on imported post or comment ID (astronomical odds).
-- Per-file SHA-256 mismatch against the manifest.
-- Network failures, oversized archives (default cap 500MB), non-200
-  responses, non-tarball content-types — all retry up to 3 attempts,
-  then SLA-sweep at 3 days.
+An import runs in three stages:
+
+1. **Unpack** the download: gunzip, read the tar, and match each file's
+   size and SHA-256 to the manifest.
+2. **Check** everything that depends on the archive alone. Nothing is
+   stored and no database lock is held. The job records the source's
+   manifest fields only after this stage passes; the signature and
+   already-imported checks follow it.
+3. **Save** in one transaction: the checks that depend on the
+   destination, then the rows and post files.
+
+Retried (up to 3 attempts, then SLA-sweep at 3 days):
+
+- network failures, oversized archives (default cap 500MB, compressed or
+  decompressed), non-200 responses;
+- bytes that don't gunzip or read as a tar;
+- a file whose size or SHA-256 doesn't match the manifest;
+- a well-formed timestamp (including `exported_at`) later than the
+  destination's clock, so a source clock slightly ahead passes on a later
+  attempt;
+- a `5xx`/`429`/`403` or network error on the `.sig` / pubkey fetch;
+- a database or disk error while saving.
+
+Refused on the first attempt, with nothing imported. Any other failure
+while checking the archive is final too.
+
+- `manifest.json` is missing, isn't JSON, or is malformed, or its `kind`
+  is `user`;
+- manifest `forum_name` (max 200), `base_url` (max 2048),
+  `exported_at` (max 40), `scope.sub` (the sub-name format; reserved
+  names are allowed here) or `pubkey_fingerprint` is malformed;
+- the manifest doesn't list `subs.json`, `posts.json`, `comments.json`,
+  `modlog.json`, `votes.json` or a post's `posts/<id>.md`, or lists a file
+  the archive doesn't carry;
+- one of those JSON files doesn't parse or has the wrong shape
+  (`posts`, `comments` and `modlog` are lists of objects, `subs` a list of
+  exactly one object named `manifest.scope.sub`, `votes` an object);
+- posts, comments and modlog rows number more than 50,000 combined;
+- a `posts/<id>.md` file is larger than 256 KiB;
+- a post or comment ID is not 16 lowercase hex, or a mod-action ID has
+  characters outside `A-Z a-z 0-9 _ -` (max 64);
+- the signature does not verify, or the archive is unsigned (see above);
+- the same source archive was already imported;
+- the destination sub name (the archive's, or `renameTo` when given) is
+  one the create form would refuse (format or reserved) or is already in
+  use — a source name that is reserved or taken here imports under a
+  `renameTo`;
+- the importer already runs the maximum of 5 active subs (disabled subs
+  don't count);
+- an ID is repeated or already in use on the destination;
+- a comment or its parent is not in the archive (or not on that post), or
+  a comment is its own ancestor;
+- an author, the sub owner or an acting mod has a handle that is not 64
+  hex; a modlog row's handle target is not non-empty text of at most 64
+  characters (hex is not required there); or any of these handles already
+  exists on the destination and was not introduced by the same source;
+- no free numeric suffix is left for a colliding pseudonym;
+- a title, body, comment or sub description exceeds the live length cap;
+- flairs, a pseudonym, `default_sort`, a modlog `action` / `target_type`
+  pair or `target_id`, or a timestamp is not something plato writes.
+
+The stored failure reason is at most 500 characters.
+
+Not every live write rule is applied: blank titles and bodies are
+accepted.
+
+Some things are changed or dropped instead of refused: a modlog row about
+the sub takes the destination sub's name as its `target_id`; a modlog row
+naming a post or comment the archive doesn't carry is skipped, as are a
+post's `flair_slug` that the sub's flair list doesn't define, a modlog
+`reason` over 10,000 characters (the action is kept), and a `base_url`
+that isn't `http(s)` (never used as a link).
+
+A comment dated before its parent is kept as is; parents are inserted
+first.
+
+Posts and comments by imported authors are left off the listings that span
+every sub (the home page's posts and comments, and `/rss`). They show on the
+sub page and its feed, the post page, the modlog, and the subscribed home
+view and personal feeds.
 
 ## OpenTimestamps anchor (M7/B6, operator-opt-in)
 

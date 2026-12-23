@@ -7,7 +7,7 @@ import { applyStaticRoute } from './static.js';
 import { readBody, parseForm, send, redirect } from './request.js';
 import { determineSourceIp } from '../auth/index.js';
 import { makeCdnTripwire } from '../cdnTripwire.js';
-import { pseudonymFor } from '../identity/pseudonym.js';
+import { pseudonymFor, HANDLE_RE } from '../identity/pseudonym.js';
 import { avatarSvg } from '../identity/avatar.js';
 import {
   submitDraft,
@@ -90,9 +90,6 @@ import {
 import { canExportSub, subExportEligibility } from '../archive/gate.js';
 import { getOrCreateInstanceKeypair } from '../archive/signing.js';
 import { enqueueSubImport, countActiveImportsForRequester } from '../archive/import-queue.js';
-
-// Handles are HMAC-SHA256 hex (64 chars) plus the SYSTEM sentinel ('0' x64).
-const HANDLE_RE = /^[0-9a-f]{64}$/;
 
 // Canonical page chrome. Every user-facing page goes through `page()`;
 // the title parameter doubles as the document title and the wordmark
@@ -1409,6 +1406,8 @@ function renderHome(req, res, { db, auth, postsDir }, searchParams) {
     // into a sub or (M6) by subscription. No algorithmic per-sub cap —
     // "no algorithm decides what you see" is the load-bearing rule, and
     // capping per-sub on the default view is itself a small algorithm.
+    // The one exclusion on the all-subs view, imported authors, is a fixed
+    // rule in the query, not ranking.
     const raw = listPostsAcrossSubs(db, { sort: filters.sort, sinceMs: sinceMs ?? undefined, limit: overFetch, offset, subNames: subNames ?? undefined });
     const sliced = sliceForPage(raw, limit);
     hasNext = sliced.hasNext;
@@ -1866,7 +1865,7 @@ function renderSubCreate(req, res, { db, auth }, searchParams) {
       <button>import</button>
     </form>
     <p class="muted">paste the URL of an exported sub archive. the server fetches the bytes directly — no upload, no chain-of-custody. if the source instance is offline, the URL must point to wherever you've mirrored the archive (archive.org, S3, a static host).</p>
-    <p class="muted">you become the new sub's mod on this instance. all original posts, comments, votes, and modlog entries are preserved verbatim. pseudonyms that collide with existing ones get bracket marks (e.g., <code>clever-tiger</code> → <code>[clever]-tiger</code>). modlog rows from the archive are tagged <code>[imported]</code>.</p>
+    <p class="muted">you become the new sub's mod on this instance. posts, comments and modlog entries come with their original dates; votes do not, so every score starts at zero. a pseudonym already taken here gets a numeric suffix that isn't shown. modlog rows from the archive are tagged <code>[imported]</code>.</p>
     <p class="muted">you'll get a memlog notification when the import finishes — usually within the next off-peak window.</p>`;
   send(
     res,
@@ -1949,7 +1948,7 @@ function importedBanner({ sub, db }) {
     ? html` · imported by <strong>${importer}</strong>`
     : html``;
   const dateLine = importedAt ? html` on <strong>${importedAt}</strong>` : html``;
-  return html`<div class="imported-banner">[imported] from <a href="${sub.imported_from_url}">${sourceHost}</a>${dateLine}${importerLine}. posts, comments, votes, and modlog are preserved verbatim from the source archive.</div>`;
+  return html`<div class="imported-banner">[imported] from <a href="${sub.imported_from_url}">${sourceHost}</a>${dateLine}${importerLine}. posts, comments, and modlog come from the source archive; scores start at zero.</div>`;
 }
 
 // Compact `[i]` chip for sub-scoped pages other than the index (post
@@ -3176,18 +3175,23 @@ async function handleCommentEdit(req, res, { db, auth, spamPatterns, urlhausHost
   }
   // Same post-write auto-collapse gates as handleAddComment: without them,
   // "post clean, edit spam in" skips the pattern file and URLhaus.
-  const { sub_name: subOfComment, body: stored } = db.prepare(
-    'SELECT p.sub_name, c.body FROM comments c JOIN posts p ON p.id = c.post_id WHERE c.id = ?',
-  ).get(commentId);
+  const { body: stored } = db.prepare('SELECT body FROM comments WHERE id = ?').get(commentId);
   const matched = matchSpamPatterns(stored, spamPatterns);
   if (matched.length > 0) {
-    applySpamMatches(db, { targetType: 'comment', targetId: commentId, subName: subOfComment, matched });
+    applySpamMatches(db, { targetType: 'comment', targetId: commentId, subName, matched });
   }
   const matchedHosts = matchUrlhaus(stored, urlhausHosts);
   if (matchedHosts.length > 0) {
-    applyUrlhausMatches(db, { targetType: 'comment', targetId: commentId, subName: subOfComment, matchedHosts });
+    applyUrlhausMatches(db, { targetType: 'comment', targetId: commentId, subName, matchedHosts });
   }
   redirect(res, `/sub/${subName}/post/${postId}#comment-${commentId}`);
+}
+
+// The post is in this sub and, when a comment is named, it is on this post.
+function urlTargetExists(db, subName, postId, commentId) {
+  if (!contentTargetInSub(db, { targetType: 'post', targetId: postId, subName })) return false;
+  return commentId == null
+    || !!db.prepare('SELECT 1 FROM comments WHERE id = ? AND post_id = ?').get(commentId, postId);
 }
 
 function wantsJson(req) {
@@ -3571,7 +3575,7 @@ function renderSubRss(res, { db, postsDir }, subName) {
 }
 
 // /rss — Atom 1.0 feed of the latest 50 non-removed, non-collapsed posts
-// across the WHOLE instance (every sub). The public firehose: the logged-out
+// across the WHOLE instance (every sub, imported authors left out). The public firehose: the logged-out
 // counterpart to the token-gated personal feed, so a reader can follow "what's
 // new here" without an account. Same latest-50 window as the per-sub and
 // personal feeds — a live sliding window recomputed per fetch, never a frozen
@@ -3965,16 +3969,17 @@ async function handleSubImportRequest(req, res, { db, auth }) {
       title: 'invalid url', message: `"${sourceUrl}" is not a valid URL.`,
     }));
   }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+  if (parsed.protocol !== 'https:') {
     return send(res, 400, errorPage(req, { db, auth }, {
-      title: 'invalid url', message: 'only http(s) URLs are supported.',
+      title: 'invalid url', message: 'only https URLs are supported.',
     }));
   }
-  if (renameTo && !/^[a-z0-9](?:[a-z0-9-]{1,28}[a-z0-9])?$/.test(renameTo)) {
-    return send(res, 400, errorPage(req, { db, auth }, {
-      title: 'bad rename',
-      message: `"${renameTo}" doesn't match plato sub-name format (lowercase, 3–30, hyphens ok, no leading/trailing hyphen).`,
-    }));
+  if (renameTo) {
+    try {
+      validateSubName(renameTo);
+    } catch (err) {
+      return send(res, 400, errorPage(req, { db, auth }, { title: 'bad rename', message: err.message }));
+    }
   }
   // One import at a time per account. Each accepted job drives a server-side
   // outbound fetch at worker time, and the (source_url, requester) dedupe is
@@ -5950,6 +5955,17 @@ export function createApp({ db, auth, disposableDomains, postsDir, exportsDir = 
       if (path === '/sub/import' && method === 'POST') return handleSubImportRequest(req, res, { db, auth });
 
       let m;
+      // Every POST under /sub/<sub>/post/<id>/ is refused before any write
+      // unless the URL's parts belong together: the sub name picks the owner
+      // carve-out and the modlog a spam collapse lands in.
+      if (method === 'POST') {
+        m = path.match(SUB_POST_COMMENT_EDIT_PATH_RE) ?? path.match(SUB_POST_EDIT_PATH_RE)
+          ?? path.match(SUB_POST_COMMENT_PATH_RE);
+        if (m && !urlTargetExists(db, m[1], m[2], m[3])) {
+          if (wantsJson(req)) return sendJson(res, 404, { error: 'not found' });
+          return send(res, 404, quickPage(req, { db, auth }, 'not found', html`<p class="muted">post not found in this sub.</p>`));
+        }
+      }
       if ((m = path.match(SUB_POST_COMMENT_EDIT_PATH_RE)) && method === 'GET') {
         return renderCommentEditPage(req, res, { db, auth }, m[1], m[2], m[3]);
       }

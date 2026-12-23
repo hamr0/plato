@@ -86,9 +86,9 @@ db.prepare('INSERT INTO subs (name, description, owner_handle, created_at) VALUE
 db.prepare('INSERT INTO sub_mods (sub_name, handle, role) VALUES (?, ?, ?)').run('lobby', ALICE, 'owner');
 const body = '---\ntitle: "first post"\nhandle: ' + ALICE + '\nsub_name: lobby\ncreated_at: ' + now + '\n---\n\nhello world from alice (real-smoke)\n';
 writeFileSync(process.env.A_POSTS + '/post01.md', body);
-db.prepare('INSERT INTO posts (id, sub_name, handle, title, file_path, created_at, score) VALUES (?, ?, ?, ?, ?, ?, ?)').run('post0000000000aa', 'lobby', ALICE, 'first post', 'posts/post01.md', now, 1.5);
-db.prepare('INSERT INTO comments (id, post_id, handle, body, created_at, score) VALUES (?, ?, ?, ?, ?, ?)').run('comm0000000000bb', 'post0000000000aa', BOB, 'top reply from bob', now, 0.5);
-db.prepare('INSERT INTO mod_actions (id, sub_name, mod_handle, action, target_type, target_id, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run('mod00000000000cc', 'lobby', ALICE, 'collapse', 'comment', 'comm0000000000bb', 'noisy', now);
+db.prepare('INSERT INTO posts (id, sub_name, handle, title, file_path, created_at, score) VALUES (?, ?, ?, ?, ?, ?, ?)').run('00000000000000aa', 'lobby', ALICE, 'first post', 'posts/post01.md', now, 1.5);
+db.prepare('INSERT INTO comments (id, post_id, handle, body, created_at, score) VALUES (?, ?, ?, ?, ?, ?)').run('00000000000000bb', '00000000000000aa', BOB, 'top reply from bob', now, 0.5);
+db.prepare('INSERT INTO mod_actions (id, sub_name, mod_handle, action, target_type, target_id, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run('mod00000000000cc', 'lobby', ALICE, 'collapse', 'comment', '00000000000000bb', 'noisy', now);
 EOF
 
 A_PORT=$(free_port)

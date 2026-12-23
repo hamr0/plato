@@ -62,7 +62,7 @@ export function validateStickyNote(note) {
   return note;
 }
 
-export function validateSubName(name) {
+export function validateSubNameFormat(name) {
   if (typeof name !== 'string') {
     throw new Error('sub name must be a string');
   }
@@ -72,8 +72,23 @@ export function validateSubName(name) {
   if (!NAME_RE.test(name)) {
     throw new Error('sub name must be lowercase alphanumeric with hyphens (no leading/trailing hyphen)');
   }
+}
+
+export function validateSubName(name) {
+  validateSubNameFormat(name);
   if (RESERVED_SUB_NAMES.has(name)) {
     throw new Error(`sub name "${name}" is reserved`);
+  }
+}
+
+// Anti-squat cap, shared by every path that adds a sub (createSub and the
+// sub import). Counts only *active* subs — see MAX_ACTIVE_SUBS_PER_OWNER.
+export function assertActiveSubSlot(db, ownerHandle) {
+  const { n } = db.prepare(
+    'SELECT COUNT(*) AS n FROM subs WHERE owner_handle = ? AND disabled_at IS NULL'
+  ).get(ownerHandle);
+  if (n >= MAX_ACTIVE_SUBS_PER_OWNER) {
+    throw new Error(`you already run ${MAX_ACTIVE_SUBS_PER_OWNER} active subs — hand one off, or let one go inactive, before adding another`);
   }
 }
 
@@ -108,15 +123,7 @@ export function createSub(db, {
     throw new Error('flairs_required cannot be set when no flairs are defined');
   }
 
-  // Anti-squat cap: count only *active* subs this owner runs (disabled ones
-  // don't count — see MAX_ACTIVE_SUBS_PER_OWNER). Checked here, inside the
-  // mechanism, so every creation path (handler, import, tests) is bound.
-  const activeOwned = db.prepare(
-    'SELECT COUNT(*) AS n FROM subs WHERE owner_handle = ? AND disabled_at IS NULL'
-  ).get(ownerHandle).n;
-  if (activeOwned >= MAX_ACTIVE_SUBS_PER_OWNER) {
-    throw new Error(`createSub: you already run ${MAX_ACTIVE_SUBS_PER_OWNER} active subs — hand one off, or let one go inactive, before creating another`);
-  }
+  assertActiveSubSlot(db, ownerHandle);
 
   db.exec('BEGIN');
   try {

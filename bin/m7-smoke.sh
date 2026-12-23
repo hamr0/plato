@@ -59,11 +59,11 @@ db.prepare('INSERT INTO sub_mods (sub_name, handle, role) VALUES (?, ?, ?)').run
 const postBody = '---\ntitle: "first post"\nhandle: ' + ALICE + '\nsub_name: lobby\ncreated_at: ' + now + '\n---\n\nhello world from alice\n';
 writeFileSync('$A_POSTS/post01.md', postBody);
 db.prepare('INSERT INTO posts (id, sub_name, handle, title, file_path, created_at, score) VALUES (?, ?, ?, ?, ?, ?, ?)')
-  .run('post0000000000aa', 'lobby', ALICE, 'first post', 'posts/post01.md', now, 1.5);
+  .run('00000000000000aa', 'lobby', ALICE, 'first post', 'posts/post01.md', now, 1.5);
 db.prepare('INSERT INTO comments (id, post_id, handle, body, created_at, score) VALUES (?, ?, ?, ?, ?, ?)')
-  .run('comm0000000000bb', 'post0000000000aa', BOB, 'top reply from bob', now, 0.5);
+  .run('00000000000000bb', '00000000000000aa', BOB, 'top reply from bob', now, 0.5);
 db.prepare('INSERT INTO mod_actions (id, sub_name, mod_handle, action, target_type, target_id, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-  .run('mod00000000000cc', 'lobby', ALICE, 'collapse', 'comment', 'comm0000000000bb', 'noisy', now);
+  .run('mod00000000000cc', 'lobby', ALICE, 'collapse', 'comment', '00000000000000bb', 'noisy', now);
 enqueueSubExport(db, { subName: 'lobby', requestedBy: ALICE });
 console.log('[smoke] seeded A: alice-tiger (mod) + bob-otter, 1 post, 1 comment, 1 mod action');
 EOF
@@ -168,13 +168,13 @@ assert.equal(sub.imported_from_url, '$URL', 'imported_from_url not stored');
 assert.match(sub.imported_from_fingerprint, /^sha256:[0-9a-f]{64}$/, 'fingerprint not in expected shape');
 assert.ok(sub.imported_at > 0 && sub.imported_at_source > 0, 'imported timestamps not set');
 
-const post = db.prepare('SELECT id, title, handle, score, file_path FROM posts WHERE id = ?').get('post0000000000aa');
+const post = db.prepare('SELECT id, title, handle, score, file_path FROM posts WHERE id = ?').get('00000000000000aa');
 assert.equal(post.title, 'first post');
 assert.equal(post.handle, ALICE, 'archived alice handle should be inserted as synthetic');
 assert.equal(post.score, 1.5, 'archived score not preserved');
 assert.ok(existsSync(resolve('$B_POSTS', post.file_path.replace(/^posts\//, ''))), 'post .md not on disk under B_POSTS');
 
-const comment = db.prepare('SELECT id, handle FROM comments WHERE id = ?').get('comm0000000000bb');
+const comment = db.prepare('SELECT id, handle FROM comments WHERE id = ?').get('00000000000000bb');
 assert.ok(comment, 'comment missing on B');
 assert.equal(comment.handle, BOB, 'archived bob handle should be inserted');
 

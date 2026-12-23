@@ -35,7 +35,15 @@ const OWNER_ONLY = new Set(['promote_mod', 'demote_mod', 'transfer_owner']);
 
 const CONTENT_ACTIONS = new Set(['collapse', 'uncollapse', 'remove', 'unremove']);
 const BAN_ACTIONS     = new Set(['ban', 'unban']);
-const SUB_STATE_ACTIONS = new Set(['auto_disable_inactivity', 'manual_reactivate']);
+
+// The target types each audit action may name; recordAction and the archive
+// importer both hold rows to it. auto_uncollapse_community, export and import
+// are written outside recordAction.
+export const ACTION_TARGET_TYPES = new Map([
+  ...[...CONTENT_ACTIONS, 'auto_uncollapse_community'].map((a) => [a, ['post', 'comment']]),
+  ...[...BAN_ACTIONS, ...OWNER_ONLY].map((a) => [a, ['handle']]),
+  ...['auto_disable_inactivity', 'manual_reactivate', 'export', 'import'].map((a) => [a, ['sub']]),
+]);
 
 // 30 days is the inactivity threshold for auto-disable. Floor-locked: this
 // is a uniform property of plato, not an operator preference. PRD §Sub
@@ -172,14 +180,9 @@ export function recordAction(db, {
   if (!subName || !modHandle || !targetType || !targetId) {
     throw new Error('recordAction: subName, modHandle, targetType, targetId required');
   }
-  if (CONTENT_ACTIONS.has(action) && !['post', 'comment'].includes(targetType)) {
-    throw new Error(`recordAction: ${action} requires targetType post|comment`);
-  }
-  if ((BAN_ACTIONS.has(action) || OWNER_ONLY.has(action)) && targetType !== 'handle') {
-    throw new Error(`recordAction: ${action} requires targetType handle`);
-  }
-  if (SUB_STATE_ACTIONS.has(action) && targetType !== 'sub') {
-    throw new Error(`recordAction: ${action} requires targetType sub`);
+  const targetTypes = ACTION_TARGET_TYPES.get(action);
+  if (!targetTypes.includes(targetType)) {
+    throw new Error(`recordAction: ${action} requires targetType ${targetTypes.join('|')}`);
   }
   // Self-ban / self-unban is a footgun (locks the mod out of their own
   // sub) with no legitimate use. Reject defensively even if the UI hides

@@ -19,7 +19,7 @@ function dateStamp() {
   return new Date().toISOString().slice(0, 10); // YYYY-MM-DD
 }
 
-function frontmatterFor({ title, handle, subName, createdAt, body }) {
+export function frontmatterFor({ title, handle, subName, createdAt, body }) {
   return [
     '---',
     `title: ${JSON.stringify(title)}`,
@@ -39,7 +39,7 @@ function frontmatterFor({ title, handle, subName, createdAt, body }) {
 // must not be re-stripped; a user body that begins with `---` is also
 // safe because the lines that follow won't match `key: value`.
 const FRONTMATTER_LINE_RE = /^[a-z_]+:\s/;
-function parseFrontmatter(raw) {
+export function parseFrontmatter(raw) {
   if (!raw.startsWith('---\n')) return raw;
   const rest = raw.slice(4);
   const close = rest.indexOf('\n---\n');
@@ -300,23 +300,30 @@ export function listRecentPosts(db, { limit = 50, offset = 0 } = {}) {
   ).all(limit, offset);
 }
 
+// Listings that span every sub (no subNames) leave out imported authors: an
+// archive chooses its own dates, so its rows could fill the shared feeds.
+export function nativeAuthorSql(handleColumn) {
+  return `${handleColumn} NOT IN (SELECT handle FROM handles WHERE imported_from_fingerprint IS NOT NULL)`;
+}
+
 // Cross-sub home feed with sort + date filters. Used by the home page's
 // top-nav (UX-E): no per-sub cap, just a global ordering with optional
 // recency window. `sort` is one of 'new' | 'top' | 'hot'; `sinceMs` is
 // the lower bound on created_at (or undefined for all-time).
 export function listPostsAcrossSubs(db, { sort = 'new', sinceMs, limit = 50, offset = 0, now = Date.now(), subNames = null } = {}) {
-  // subNames: null/undefined → no restriction; [] → empty result (the
+  // subNames: null/undefined → every sub, minus imported authors; [] → empty result (the
   // user is subscribed to nothing — short-circuit instead of running a
   // `sub_name IN ()` which is a SQL syntax error). Non-empty → IN (?,?).
   if (Array.isArray(subNames) && subNames.length === 0) return [];
   const clauses = [];
   const params = [];
-  if (sinceMs != null) { clauses.push('created_at >= ?'); params.push(sinceMs); }
+  if (subNames == null) clauses.push(nativeAuthorSql('posts.handle'));
+  if (sinceMs != null) { clauses.push('posts.created_at >= ?'); params.push(sinceMs); }
   if (Array.isArray(subNames) && subNames.length > 0) {
-    clauses.push(`sub_name IN (${subNames.map(() => '?').join(',')})`);
+    clauses.push(`posts.sub_name IN (${subNames.map(() => '?').join(',')})`);
     params.push(...subNames);
   }
-  const where = clauses.length > 0 ? `WHERE ${clauses.map((c) => `posts.${c}`).join(' AND ')}` : '';
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
   const baseSelect = `SELECT posts.*,
     s.sensitive AS sub_sensitive,
     (SELECT COUNT(*) FROM comments WHERE post_id = posts.id) AS comment_count

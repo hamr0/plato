@@ -308,3 +308,19 @@ test('POST /memlog/rss-regenerate: rotates the token, redirects to /memlog', asy
   assert.ok(secondMatch);
   assert.notEqual(secondMatch[1], firstToken);
 });
+
+test('GET /u/<token>/subs.rss: includes imported posts from a subscribed sub', async (t) => {
+  const ctx = await spinUp(); t.after(() => teardown(ctx));
+  const { db, postsDir } = ctx;
+  const author = 'c'.repeat(64);
+  seedAuthor(db, author);
+  db.prepare("UPDATE handles SET imported_from_fingerprint = 'unsigned' WHERE handle = ?").run(author);
+  seedPost(db, postsDir, { sub: 'lobby', handle: author, title: 'IMPORTED-MARK' });
+  const subscriber = 'd'.repeat(64);
+  seedAuthor(db, subscriber);
+  subscribe(db, { handle: subscriber, subName: 'lobby' });
+  const token = getOrCreateRssToken(db, subscriber);
+
+  const body = await (await fetch(`${ctx.baseUrl}/u/${token}/subs.rss`)).text();
+  assert.match(body, /IMPORTED-MARK/);
+});

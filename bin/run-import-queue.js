@@ -9,14 +9,15 @@
 // IMPORT_OFFPEAK_START / IMPORT_OFFPEAK_END / IMPORT_OFFPEAK_DISABLE).
 //
 // Per-job flow:
-//   1. Fetch source URL (HTTPS preferred). Refuse non-200, oversize.
+//   1. Fetch source URL (HTTPS only, redirects included). Refuse non-200, oversize.
 //   2. Gunzip → tar buffer (decompressed size also capped).
-//   3. Parse + verify per-file SHA-256 (transit integrity).
+//   3. Gate: verify per-file SHA-256 and check everything that needs only
+//      the archive (parseAndVerifyArchive).
 //   4. Verify the Ed25519 signature against the source origin's published
 //      key (archive-format.md → Verifying). Refuse forged/unsigned archives
 //      before any insert. The trust anchor is the pasted URL's origin.
 //   5. Check idempotence — was this exact source archive already imported?
-//   6. Open transaction; importSubArchive(); commit.
+//   6. Open transaction; save with importSubArchive(); commit.
 //   7. Emit memlog notification (import_ready or import_failed).
 // Retry up to MAX_ATTEMPTS; SLA sweep terminal-fails stuck rows.
 
@@ -31,7 +32,7 @@ import {
   findCompletedImportBySource,
 } from '../src/archive/import-queue.js';
 import { recordNotification } from '../src/content/notification.js';
-import { parseAndVerifyArchive, importSubArchive } from '../src/archive/import.js';
+import { parseAndVerifyArchive, importSubArchive, removePostFiles } from '../src/archive/import.js';
 import { verifyArchiveSignature, signatureFetchDisposition } from '../src/archive/signing.js';
 import { assertPublicUrl } from '../src/archive/ssrf.js';
 import { initFlightlog } from '../src/flightlog.js';
@@ -112,9 +113,8 @@ try {
   const tarBuf = gunzipSync(gz, { maxOutputLength: MAX_ARCHIVE_BYTES });
   const parsed = parseAndVerifyArchive(tarBuf);
 
-  // Stamp manifest metadata onto the row regardless of what comes next —
-  // useful for memlog rendering on a later failure, and for idempotence
-  // checks if a partial run is retried.
+  // Stamped once the gate has bounded these strings, so they survive a later
+  // failure.
   recordSourceMetadata(db, job.id, {
     sourceScopeSub: parsed.manifest.scope.sub,
     sourceExportedAt: parsed.manifest.exported_at,
@@ -180,7 +180,11 @@ try {
     });
     db.exec('COMMIT');
   } catch (err) {
-    db.exec('ROLLBACK');
+    // Set only when it was COMMIT that threw.
+    removePostFiles(result?.postFiles ?? []);
+    // SQLite rolls back by itself on some errors (disk full); a second
+    // ROLLBACK would throw and replace the error.
+    if (db.isTransaction) db.exec('ROLLBACK');
     throw err;
   }
 
@@ -195,9 +199,9 @@ try {
     snippet:
       `imported //${result.subName} from ${parsed.manifest.instance.forum_name || 'an external instance'} · ` +
       `${result.counts.posts} posts, ${result.counts.comments} comments` +
-      (result.counts.bracketed > 0 ? ` · ${result.counts.bracketed} pseudonyms bracketed` : ''),
+      (result.counts.disambiguated > 0 ? ` · ${result.counts.disambiguated} pseudonyms given a numeric suffix` : ''),
   });
-  console.log(`[import-queue] done job=${job.id} sub=//${result.subName} posts=${result.counts.posts} comments=${result.counts.comments} bracketed=${result.counts.bracketed}`);
+  console.log(`[import-queue] done job=${job.id} sub=//${result.subName} posts=${result.counts.posts} comments=${result.counts.comments} disambiguated=${result.counts.disambiguated}`);
 } catch (err) {
   const result = failImport(db, job.id, { errorMessage: err.message, terminal: err.terminal === true });
   if (result === 'failed') {

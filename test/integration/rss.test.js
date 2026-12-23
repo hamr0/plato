@@ -224,3 +224,28 @@ test('GET /sub/<name>/rss: post body / title with HTML special chars are XML-esc
   // Title special chars escape into entities, never into raw < > &.
   assert.match(body, /<title>a &lt; b &amp; c &gt; d<\/title>/);
 });
+
+test('imported posts: left out of /rss, kept in the sub feed', async (t) => {
+  const ctx = await spinUp(); t.after(() => teardown(ctx));
+  const { db, postsDir } = ctx;
+  seedSub(db, 'lobby');
+  const native = 'a'.repeat(64);
+  const signed = '1'.repeat(64);
+  const unsigned = '2'.repeat(64);
+  for (const h of [native, signed, unsigned]) seedAuthor(db, h);
+  const mark = db.prepare('UPDATE handles SET imported_from_fingerprint = ? WHERE handle = ?');
+  mark.run('sha256:' + 'f'.repeat(64), signed);
+  mark.run('unsigned', unsigned);
+  seedPost(db, postsDir, { sub: 'lobby', handle: native, title: 'NATIVE-MARK' });
+  seedPost(db, postsDir, { sub: 'lobby', handle: signed, title: 'SIGNED-MARK' });
+  seedPost(db, postsDir, { sub: 'lobby', handle: unsigned, title: 'UNSIGNED-MARK' });
+
+  const home = await (await fetch(ctx.baseUrl + '/rss')).text();
+  assert.match(home, /NATIVE-MARK/);
+  assert.doesNotMatch(home, /SIGNED-MARK/);
+  assert.doesNotMatch(home, /UNSIGNED-MARK/);
+  const sub = await (await fetch(ctx.baseUrl + '/sub/lobby/rss')).text();
+  assert.match(sub, /NATIVE-MARK/);
+  assert.match(sub, /SIGNED-MARK/);
+  assert.match(sub, /UNSIGNED-MARK/);
+});

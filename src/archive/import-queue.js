@@ -26,6 +26,7 @@
 import { randomBytes } from 'node:crypto';
 
 const ID_BYTES = 8; // → 16-hex job id
+const ERROR_MESSAGE_MAX = 500;
 export const MAX_ATTEMPTS = 3;
 const ONE_DAY_MS = 24 * 60 * 60 * 1000;
 export const IMPORT_SLA_MS = 3 * ONE_DAY_MS;
@@ -42,8 +43,8 @@ function assertUrl(label, value) {
   }
   let parsed;
   try { parsed = new URL(value); } catch { throw new Error(`${label}: sourceUrl is not a valid URL`); }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error(`${label}: sourceUrl must be http(s)`);
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`${label}: sourceUrl must be https`);
   }
 }
 
@@ -160,15 +161,16 @@ export function completeImport(db, jobId, { importedSubName, now = Date.now() })
 export function failImport(db, jobId, { errorMessage, terminal = false, now = Date.now() }) {
   const job = db.prepare('SELECT retry_count FROM import_jobs WHERE id = ?').get(jobId);
   if (!job) throw new Error(`failImport: job ${jobId} not found`);
+  const message = errorMessage?.slice(0, ERROR_MESSAGE_MAX) ?? null;
   if (!terminal && job.retry_count < MAX_ATTEMPTS) {
     db.prepare(
       `UPDATE import_jobs SET started_at = NULL, error_message = ? WHERE id = ?`
-    ).run(errorMessage ?? null, jobId);
+    ).run(message, jobId);
     return 'requeued';
   }
   db.prepare(
     `UPDATE import_jobs SET failed_at = ?, error_message = ? WHERE id = ?`
-  ).run(now, errorMessage ?? null, jobId);
+  ).run(now, message, jobId);
   return 'failed';
 }
 
